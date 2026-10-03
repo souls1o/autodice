@@ -535,7 +535,7 @@ async def build_stats_text():
 
 
 def _http_request(method, url, **kwargs):
-    kwargs.setdefault("timeout", 15)
+    kwargs.setdefault("timeout", 10)
     return requests.request(method, url, **kwargs)
 
 
@@ -550,7 +550,7 @@ async def send_apirone(coin, address, amount):
             f"https://apirone.com/api/v2/accounts/{config.APIRONE_ACCOUNT}/transfer",
             params={"transfer-key": config.APIRONE_TRANSFER_KEY},
             json={"currency": coin.lower(), "destinations": [{"address": address, "amount": amount}]},
-            timeout=20,
+            timeout=15,
         )
         if resp.status_code in (200, 201):
             try:
@@ -874,7 +874,7 @@ async def _poll_ticket_deposit_addresses_locked(bot, items, deduct_fn, send_chan
 
 _ACCOUNT_BALANCE_CACHE = None
 _ACCOUNT_BALANCE_AT = 0.0
-_ACCOUNT_BALANCE_TTL = 20.0
+_ACCOUNT_BALANCE_TTL = 30.0
 
 
 async def get_account_balance(*, fresh=False):
@@ -888,7 +888,7 @@ async def get_account_balance(*, fresh=False):
         resp = await _http(
             "GET",
             f"https://apirone.com/api/v2/accounts/{config.APIRONE_ACCOUNT}/balance",
-            timeout=15,
+            timeout=8,
         )
         if resp.status_code == 200:
             _ACCOUNT_BALANCE_CACHE = resp.json()
@@ -917,34 +917,47 @@ async def get_wallets():
     return {"wallets": wallets}
 
 
-async def _coin_balance_usd(coin, total_smallest):
+async def _coin_balance_usd(coin, total_smallest, price=None):
     crypto = total_smallest / UNITS[coin]
-    return crypto * await get_price_async(coin)
+    if price is None:
+        price = await get_price_async(coin)
+    return crypto * float(price)
+
+
+async def _usd_from_balance_data(data):
+    """Convert an Apirone account balance payload to total USD (parallel prices)."""
+    if not data:
+        return 0.0
+    balances = {
+        entry.get("currency", "").lower(): entry.get("total", 0)
+        for entry in data.get("balance", [])
+    }
+    prices = await asyncio.gather(
+        *[get_price_async(coin) for coin in HOUSE_COINS],
+        return_exceptions=True,
+    )
+    total_usd = 0.0
+    for coin, price in zip(HOUSE_COINS, prices):
+        if isinstance(price, Exception):
+            continue
+        smallest = balances.get(coin, 0)
+        try:
+            total_usd += await _coin_balance_usd(coin, smallest, price=price)
+        except Exception:
+            pass
+    return round(total_usd, 2)
 
 
 async def get_house_balance_usd():
     data = await get_account_balance()
     if not data:
         return 0.0
-
-    balances = {
-        entry.get("currency", "").lower(): entry.get("total", 0)
-        for entry in data.get("balance", [])
-    }
-
-    total_usd = 0.0
-    for coin in HOUSE_COINS:
-        smallest = balances.get(coin, 0)
-        try:
-            total_usd += await _coin_balance_usd(coin, smallest)
-        except Exception:
-            pass
-    return round(total_usd, 2)
+    return await _usd_from_balance_data(data)
 
 
 async def get_house_balance_text():
     data = await get_account_balance()
     if not data:
         return "❌ Could not fetch house balance from Apirone."
-    total_usd = await get_house_balance_usd()
+    total_usd = await _usd_from_balance_data(data)
     return f"**🏦 House Balance**\n*Balance:* `${total_usd:,.2f}`"

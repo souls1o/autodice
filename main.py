@@ -157,7 +157,11 @@ async def on_ready():
     async def _prefetch_prices():
         from bets import get_price_async
         try:
-            await get_price_async("ltc")
+            await asyncio.gather(
+                get_price_async("btc"),
+                get_price_async("eth"),
+                get_price_async("ltc"),
+            )
         except Exception as exc:
             print(f"[prices] prefetch failed: {exc}")
 
@@ -216,7 +220,7 @@ async def before_watchdog():
     await bot.wait_until_ready()
 
 
-@tasks.loop(seconds=8)
+@tasks.loop(seconds=15)
 async def deposit_poll():
     if not bot.is_ready():
         return

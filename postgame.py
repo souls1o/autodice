@@ -23,8 +23,9 @@ from forms import build_confirm_text, ticket_mention
 from message_queue import reply_message, send_channel
 
 RERUN_TIMEOUT_SECONDS = 180
-GAME_NUMBER_PATTERN = re.compile(r"Game\s*#(\d+)", re.IGNORECASE)
+GAME_NUMBER_PATTERN = re.compile(r"Game\s*#\s*(\d+)", re.IGNORECASE)
 GAME_NUMBER_SCAN_LIMIT = 10
+GAME_NUMBER_SCAN_TIMEOUT = 5.0
 _game_number_lock = asyncio.Lock()
 _last_assigned_game_number = None
 
@@ -36,28 +37,70 @@ def _parse_game_number(content):
     return int(match.group(1)) if match else None
 
 
+def _game_number_from_message(message):
+    """Pull Game #N from message content or embeds."""
+    num = _parse_game_number(getattr(message, "content", None) or "")
+    if num is not None:
+        return num
+    for embed in getattr(message, "embeds", None) or []:
+        for text in (
+            getattr(embed, "title", None),
+            getattr(embed, "description", None),
+            getattr(embed, "footer", None) and getattr(embed.footer, "text", None),
+        ):
+            num = _parse_game_number(text or "")
+            if num is not None:
+                return num
+        for field in getattr(embed, "fields", None) or []:
+            num = _parse_game_number(getattr(field, "name", None) or "")
+            if num is not None:
+                return num
+            num = _parse_game_number(getattr(field, "value", None) or "")
+            if num is not None:
+                return num
+    return None
+
+
 async def _read_latest_logged_game_number(guild, bot=None):
-    """Most recent `Game #N` in GAME_LOG_CHANNEL (history is newest-first). Read-only."""
-    channel = guild.get_channel(config.GAME_LOG_CHANNEL_ID) if guild else None
+    """
+    Most recent `Game #N` in GAME_LOG_CHANNEL (newest-first history).
+    Read-only — never posts to the log channel.
+    """
+    channel = None
+    if guild is not None:
+        channel = guild.get_channel(config.GAME_LOG_CHANNEL_ID)
     if channel is None and bot is not None:
         try:
             channel = await bot.fetch_channel(config.GAME_LOG_CHANNEL_ID)
-        except Exception:
+        except Exception as exc:
+            print(f"[game_num] fetch log channel failed: {exc}")
             channel = None
     if channel is None:
+        print(f"[game_num] log channel {config.GAME_LOG_CHANNEL_ID} unavailable")
         return None
 
-    async for message in channel.history(limit=GAME_NUMBER_SCAN_LIMIT):
-        game_num = _parse_game_number(message.content)
-        if game_num is not None:
-            return game_num
-    return None
+    async def _scan():
+        async for message in channel.history(limit=GAME_NUMBER_SCAN_LIMIT):
+            game_num = _game_number_from_message(message)
+            if game_num is not None:
+                return game_num
+        return None
+
+    try:
+        return await asyncio.wait_for(_scan(), timeout=GAME_NUMBER_SCAN_TIMEOUT)
+    except asyncio.TimeoutError:
+        print("[game_num] history scan timed out")
+        return None
+    except Exception as exc:
+        print(f"[game_num] history scan failed: {exc}")
+        return None
 
 
 async def get_next_game_number(guild, bot=None):
     """
     Next id = latest Game # scanned from the log channel + 1.
-    Never posts to the log channel — announcement goes to the ticket only.
+    In-process floor avoids duplicate #s when concurrent tickets end before the
+    log channel is updated (we never post there).
     """
     global _last_assigned_game_number
     async with _game_number_lock:
@@ -65,6 +108,9 @@ async def get_next_game_number(guild, bot=None):
         floor = max(logged or 0, _last_assigned_game_number or 0)
         next_num = floor + 1
         _last_assigned_game_number = next_num
+        print(
+            f"[game_num] logged={logged} floor={floor} → next=#{next_num}"
+        )
         return next_num
 
 
@@ -90,7 +136,11 @@ async def post_victory_message(guild, form, bot=None):
 async def announce_game_result(ticket_channel, form, self_won, bot_user, bot=None):
     from bets import get_match_bets, get_match_his_display
 
-    game_num = await get_next_game_number(ticket_channel.guild, bot)
+    guild = getattr(ticket_channel, "guild", None)
+    if guild is None and bot is not None and getattr(config, "GUILD_ID", None):
+        guild = bot.get_guild(config.GUILD_ID)
+
+    game_num = await get_next_game_number(guild, bot)
     mention = ticket_mention(ticket_channel, form)
     _his_bet_usd, my_bet_usd, _coin, _rakeback = get_match_bets(form)
     his_display = format_bet_display(get_match_his_display(form))

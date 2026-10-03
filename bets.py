@@ -513,14 +513,21 @@ def get_price(coin):
 
 
 async def get_price_async(coin):
+    """
+    Return cached USD price. Uses stale cache immediately and refreshes in the
+    background so game sends / withdraws are not blocked on CoinGecko.
+    """
     coin = coin.lower()
     if coin not in COINGECKO_IDS:
         raise ValueError(f"Unsupported coin: {coin}")
-    if _prices_fresh() and coin in _PRICE_CACHE:
+    if coin in _PRICE_CACHE:
+        if not _prices_fresh():
+            _schedule_price_refresh()
         return _PRICE_CACHE[coin]
     async with _PRICE_REFRESH_LOCK:
-        if not _prices_fresh() or coin not in _PRICE_CACHE:
-            await asyncio.to_thread(_refresh_prices_sync)
+        if coin in _PRICE_CACHE:
+            return _PRICE_CACHE[coin]
+        await asyncio.to_thread(_refresh_prices_sync)
     return _PRICE_CACHE[coin]
 
 
