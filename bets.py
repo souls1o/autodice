@@ -229,16 +229,18 @@ def get_match_bets(form):
     rewrite fair house edge (auto-log AND hold settlement).
     Returns (his_bet_usd, my_bet_usd, coin, rakeback).
     """
-    settled = (form or {}).get("settled_bets") or {}
-    if settled and (
-        settled.get("my_bet_usd") is not None or settled.get("his_bet_usd") is not None
-    ):
-        return (
-            round(float(settled.get("his_bet_usd") or 0), 2),
-            round(float(settled.get("my_bet_usd") or 0), 2),
-            "ltc",
-            bool(settled.get("rakeback")),
-        )
+    # settle_ledger survives clear_match_stake_freeze (rerun yes/no race).
+    for key in ("settle_ledger", "settled_bets"):
+        frozen = (form or {}).get(key) or {}
+        if frozen and (
+            frozen.get("my_bet_usd") is not None or frozen.get("his_bet_usd") is not None
+        ):
+            return (
+                round(float(frozen.get("his_bet_usd") or 0), 2),
+                round(float(frozen.get("my_bet_usd") or 0), 2),
+                frozen.get("coin") or "ltc",
+                bool(frozen.get("rakeback")),
+            )
     his_bet_usd, my_bet_usd, coin = get_bet_info(form)
     return (
         round(float(his_bet_usd or 0), 2),
@@ -246,6 +248,43 @@ def get_match_bets(form):
         coin or "ltc",
         is_rakeback_bet(form),
     )
+
+
+def capture_settle_ledger(form):
+    """
+    Snapshot match stakes for stats / profile profit / history.
+    Must be called while settled_bets (or live form) still reflects the finished match.
+    Not cleared by clear_match_stake_freeze — rerun prompts must not rewrite ledger math.
+    """
+    if not form:
+        return None
+    settled = form.get("settled_bets") or {}
+    if settled and (
+        settled.get("my_bet_usd") is not None or settled.get("his_bet_usd") is not None
+    ):
+        his_bet_usd = round(float(settled.get("his_bet_usd") or 0), 2)
+        my_bet_usd = round(float(settled.get("my_bet_usd") or 0), 2)
+        his_display = round(
+            float(settled.get("his_display_usd", settled.get("his_bet_usd") or 0)), 2
+        )
+        rakeback = bool(settled.get("rakeback"))
+        edge = settled.get("fair_edge", form.get("match_fair_edge", form.get("fair_edge")))
+    else:
+        his_bet_usd, my_bet_usd, _coin = get_bet_info(form)
+        his_bet_usd = round(float(his_bet_usd or 0), 2)
+        my_bet_usd = round(float(my_bet_usd or 0), 2)
+        his_display = round(float(display_his_bet_usd(form) or 0), 2)
+        rakeback = is_rakeback_bet(form)
+        edge = form.get("match_fair_edge", form.get("fair_edge", 0.10))
+    form["settle_ledger"] = {
+        "his_bet_usd": his_bet_usd,
+        "my_bet_usd": my_bet_usd,
+        "his_display_usd": his_display,
+        "rakeback": rakeback,
+        "fair_edge": float(edge if edge is not None else 0.10),
+        "coin": "ltc",
+    }
+    return form["settle_ledger"]
 
 
 def freeze_match_fair_edge(form):
@@ -265,12 +304,16 @@ def clear_match_stake_freeze(form):
     form.pop("settled_bets", None)
     form.pop("match_fair_edge", None)
     form.pop("hold_stake_deducted", None)
+    # Keep settle_ledger — background profit/stats/history may still need it.
 
 
 def get_match_his_display(form):
-    settled = (form or {}).get("settled_bets") or {}
-    if settled:
-        return round(float(settled.get("his_display_usd", settled.get("his_bet_usd") or 0)), 2)
+    for key in ("settle_ledger", "settled_bets"):
+        frozen = (form or {}).get(key) or {}
+        if frozen:
+            return round(
+                float(frozen.get("his_display_usd", frozen.get("his_bet_usd") or 0)), 2
+            )
     return display_his_bet_usd(form)
 
 

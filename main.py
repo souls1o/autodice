@@ -463,6 +463,53 @@ async def _handle_message(message: discord.Message):
                 "Usage: `!withdraw <usd_amount|all> <ltc_address>` *(MM tip balance)*",
             )
             return
+        if message.author.id == config.ADMIN_USER_ID and (
+            content == "!ban" or content.startswith("!ban ")
+        ):
+            from users import ban_user, parse_discord_user_id
+
+            parts = message.content.strip().split(maxsplit=1)
+            if len(parts) < 2:
+                await reply_message(message, "Usage: `!ban <user_id|@mention>`")
+                return
+            try:
+                target_id = parse_discord_user_id(parts[1], mentions=message.mentions)
+            except (TypeError, ValueError):
+                await reply_message(message, "❌ Invalid user id / mention.")
+                return
+            try:
+                _ok, text = await asyncio.wait_for(
+                    ban_user(target_id, banned_by=message.author.id),
+                    timeout=8.0,
+                )
+            except Exception as exc:
+                print(f"[dm] !ban failed: {exc}")
+                await reply_message(message, "❌ Could not ban user (database timeout).")
+                return
+            await reply_message(message, text)
+            return
+        if message.author.id == config.ADMIN_USER_ID and (
+            content == "!unban" or content.startswith("!unban ")
+        ):
+            from users import parse_discord_user_id, unban_user
+
+            parts = message.content.strip().split(maxsplit=1)
+            if len(parts) < 2:
+                await reply_message(message, "Usage: `!unban <user_id|@mention>`")
+                return
+            try:
+                target_id = parse_discord_user_id(parts[1], mentions=message.mentions)
+            except (TypeError, ValueError):
+                await reply_message(message, "❌ Invalid user id / mention.")
+                return
+            try:
+                _ok, text = await asyncio.wait_for(unban_user(target_id), timeout=8.0)
+            except Exception as exc:
+                print(f"[dm] !unban failed: {exc}")
+                await reply_message(message, "❌ Could not unban user (database timeout).")
+                return
+            await reply_message(message, text)
+            return
         if message.author.id == config.ADMIN_USER_ID and content.startswith("!add-wager"):
             # Usage: !add-wager <amount> [user_id|@mention]
             from users import admin_add_wager, parse_discord_user_id

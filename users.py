@@ -6,6 +6,10 @@ from services import db
 
 users_collection = db.users
 tip_ledger_collection = db.tip_ledger
+bans_collection = db.bans
+
+BANNED_USER_MESSAGE = "❌ That user is banned from using the bot."
+BANNED_TICKET_MESSAGE = "❌ You are banned from using the bot."
 
 # Level thresholds by cumulative XP ($1 wagered = 1 XP). Level 1 at $0 wagered.
 LEVEL_XP = [0, 250, 1250, 3750]
@@ -611,13 +615,13 @@ async def credit_mm_tip_for_game(form, self_won):
     if not mm_id:
         return
 
-    from bets import get_bet_info, is_rakeback_bet
+    from bets import get_match_bets
 
+    his_bet_usd, _my_bet_usd, _coin, rakeback = get_match_bets(form)
     # Rakeback: player side shows $0 cash wager — no tip.
-    if is_rakeback_bet(form):
+    if rakeback:
         return
 
-    his_bet_usd, _my_bet_usd, _coin = get_bet_info(form)
     tip = round(float(his_bet_usd) * config.MM_TIP_RATE, 2)
     if tip <= 0:
         return
@@ -863,6 +867,53 @@ def parse_discord_user_id(raw, *, mentions=None):
         if mentions:
             return int(mentions[0].id)
         raise
+
+
+async def is_user_banned(discord_id):
+    """True if this Discord user is banned from tickets / !setplayer."""
+    if discord_id is None:
+        return False
+    try:
+        uid = int(discord_id)
+    except (TypeError, ValueError):
+        return False
+    doc = await bans_collection.find_one({"_id": _user_id(uid)})
+    return bool(doc)
+
+
+async def ban_user(discord_id, *, banned_by=None):
+    """Ban a user. Returns (ok, message)."""
+    import config
+
+    try:
+        uid = int(discord_id)
+    except (TypeError, ValueError):
+        return False, "❌ Invalid user id."
+    if uid == config.ADMIN_USER_ID:
+        return False, "❌ Cannot ban the admin."
+    now = datetime.utcnow()
+    existing = await bans_collection.find_one({"_id": _user_id(uid)})
+    if existing:
+        return True, f"✅ <@{uid}> is already banned."
+    await bans_collection.insert_one({
+        "_id": _user_id(uid),
+        "discord_id": uid,
+        "banned_at": now,
+        "banned_by": int(banned_by) if banned_by is not None else None,
+    })
+    return True, f"✅ Banned <@{uid}> (`{uid}`)."
+
+
+async def unban_user(discord_id):
+    """Remove a ban. Returns (ok, message)."""
+    try:
+        uid = int(discord_id)
+    except (TypeError, ValueError):
+        return False, "❌ Invalid user id."
+    result = await bans_collection.delete_one({"_id": _user_id(uid)})
+    if result.deleted_count <= 0:
+        return False, f"❌ <@{uid}> is not banned."
+    return True, f"✅ Unbanned <@{uid}> (`{uid}`)."
 
 
 async def admin_add_wager(target_user_id, amount_usd):

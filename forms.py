@@ -128,6 +128,8 @@ def build_dm_help_text(user_id, *, is_mm=False):
             "",
             "**🔧 Admin**",
             "`!stats` — wagered, profit, games, and house balance",
+            "`!ban <user_id>` — ban a user from tickets / !setplayer",
+            "`!unban <user_id>` — remove a ban",
             "`!add-wager <amount> [user]` — add wagered (updates level/perks/rakeback)",
             "`!withdraw <coin> <address> <usd>` — Apirone send (`btc`/`eth`/`ltc`/`usdt@eth`/…)",
             "`!wallet` — wallet addresses",
@@ -609,6 +611,12 @@ async def _start_ticket_form(channel, bot_user, bot=None):
 
     ticket_user_id = await resolve_ticket_user_id(channel, bot_user, was_tracked=was_tracked)
     if not ticket_user_id:
+        return
+
+    from users import BANNED_TICKET_MESSAGE, is_user_banned
+
+    if await is_user_banned(ticket_user_id):
+        await send_channel(channel, BANNED_TICKET_MESSAGE)
         return
 
     register_ticket_channel(channel.id)
@@ -1105,7 +1113,7 @@ def _setplayer_target_id(message, raw):
 
 async def handle_setplayer_command(message, bot_user):
     """Transfer ticket ownership. Player may use this anytime except during a match."""
-    from users import attach_user_to_form
+    from users import BANNED_USER_MESSAGE, attach_user_to_form, is_user_banned
 
     channel = message.channel
     form = get_form(channel.id)
@@ -1131,6 +1139,9 @@ async def handle_setplayer_command(message, bot_user):
         return
     if new_id == form.get("ticket_user_id"):
         await send_channel(channel, "❌ That user is already the ticket player.")
+        return
+    if await is_user_banned(new_id):
+        await send_channel(channel, BANNED_USER_MESSAGE)
         return
 
     form["ticket_user_id"] = new_id

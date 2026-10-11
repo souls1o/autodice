@@ -332,50 +332,66 @@ async def fund_rerun_wager(channel, form):
     return await apply_hold_after_confirm(channel, form)
 
 
-async def _post_game_background(channel, form, self_won, bot_user, bot):
-    async def _report(where, exc):
-        print(f"[end_game] {where} failed: {exc}")
-        if bot:
-            try:
-                from notifications import notify_admin_error
-                await notify_admin_error(bot, f"end_game.{where}", exc, channel=channel)
-            except Exception:
-                pass
-
+async def _report_end_game(where, exc, bot, channel):
+    print(f"[end_game] {where} failed: {exc}")
     if bot:
         try:
-            await notify_admin_game_result(bot, channel, form, self_won)
-        except Exception as exc:
-            await _report("notify_admin_game_result", exc)
+            from notifications import notify_admin_error
+            await notify_admin_error(bot, f"end_game.{where}", exc, channel=channel)
+        except Exception:
+            pass
+
+
+async def _flush_settle_ledger(channel, form, self_won, bot):
+    """Write stats / history / profile profit using the frozen settle_ledger."""
+    from bets import capture_settle_ledger, get_match_bets
+
+    if not form.get("settle_ledger"):
+        capture_settle_ledger(form)
+    his_bet_usd, my_bet_usd, _coin, rakeback = get_match_bets(form)
+    print(
+        f"[ledger] ticket={getattr(channel, 'id', '?')} self_won={self_won} "
+        f"rakeback={rakeback} bets={my_bet_usd}v{his_bet_usd}"
+    )
 
     try:
         await track_stats(form, self_won)
     except Exception as exc:
-        await _report("track_stats", exc)
+        await _report_end_game("track_stats", exc, bot, channel)
 
     try:
         from services import record_game_history
         await record_game_history(form, self_won)
     except Exception as exc:
-        await _report("record_game_history", exc)
+        await _report_end_game("record_game_history", exc, bot, channel)
 
     try:
         from users import record_user_profit_on_game_end
         await record_user_profit_on_game_end(form, self_won)
     except Exception as exc:
-        await _report("record_user_profit", exc)
+        await _report_end_game("record_user_profit", exc, bot, channel)
 
     if self_won:
         try:
             from users import credit_mm_tip_for_game
             await credit_mm_tip_for_game(form, self_won)
         except Exception as exc:
-            await _report("credit_mm_tip", exc)
+            await _report_end_game("credit_mm_tip", exc, bot, channel)
+
+    form.pop("settle_ledger", None)
+
+
+async def _post_game_background(channel, form, self_won, bot_user, bot):
+    if bot:
+        try:
+            await notify_admin_game_result(bot, channel, form, self_won)
+        except Exception as exc:
+            await _report_end_game("notify_admin_game_result", exc, bot, channel)
 
     try:
         await post_victory_message(channel.guild, form, bot)
     except Exception as exc:
-        await _report("post_victory_message", exc)
+        await _report_end_game("post_victory_message", exc, bot, channel)
 
 
 async def get_or_create_ticket_house_address(channel, form=None, coin="ltc"):
@@ -464,6 +480,10 @@ async def end_game(channel, form, self_won, bot_user, bot=None):
             except Exception:
                 pass
 
+    # Snapshot stakes NOW before announce/rerun can clear settled_bets.
+    from bets import capture_settle_ledger
+    capture_settle_ledger(form)
+
     try:
         await announce_game_result(channel, form, self_won, bot_user, bot)
     except Exception as exc:
@@ -474,6 +494,9 @@ async def end_game(channel, form, self_won, bot_user, bot=None):
                 await notify_admin_error(bot, "end_game.announce", exc, channel=channel)
             except Exception:
                 pass
+
+    # Flush profit/stats/history before rerun prompt — yes/no used to clear stakes mid-flight.
+    await _flush_settle_ledger(channel, form, self_won, bot)
 
     mention = ticket_mention(channel, form)
     rerun_text = f"{mention} Do you want to rerun? (yes/no)\n-# !rerun to rerun with the same settings"
@@ -609,6 +632,7 @@ async def start_new_form_from_yes(channel, form, bot_user, bot=None):
     session = get_ticket_session(channel.id)
     session.pop("require_bot_ping", None)
     session.pop("settled_bets", None)
+    session.pop("settle_ledger", None)
     session.pop("match_fair_edge", None)
     session.pop("hold_stake_deducted", None)
     session.pop("stake_from_hold", None)

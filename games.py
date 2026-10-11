@@ -311,6 +311,10 @@ async def handle_user_roll(message, form, bot_user):
     if message.author.id != ticket_user_id:
         return
 
+    # Pre-confirm -rolls (at/before game-start watermark) are never accepted.
+    if message.id <= _roll_cmd_floor_id(state):
+        return
+
     # Both sides already rolled and score is posting — queue for the next round.
     if state.get("scoring"):
         if not form.get("match_settled"):
@@ -487,8 +491,11 @@ def parse_roll_from_embed(message):
         parts.append(field.name or "")
         parts.append(field.value or "")
     for text in parts:
-        match = ROLL_EMBED_PATTERN.search(text)
-        if match:
+        for match in ROLL_EMBED_PATTERN.finditer(text):
+            # Skip "6&6" etc. echoed from `-roll 6&6` hype, not the dice result.
+            prefix = text[max(0, match.start() - 12):match.start()].lower()
+            if "-roll" in prefix:
+                continue
             return int(match.group(1)), int(match.group(2))
     return None
 
@@ -502,12 +509,64 @@ def _next_expected_user_roll_id(state):
     return None
 
 
-async def _find_nearest_roll_cmd(channel, embed_message):
-    """Nearest -roll command before this embed (any author)."""
+def _roll_cmd_floor_id(state):
+    """Message ids at/before this are pre-confirm and must never pair."""
+    return int(state.get("roll_cmd_floor_id") or 0)
+
+
+async def _channel_latest_message_id(channel):
+    async for msg in channel.history(limit=1):
+        return msg.id
+    return 0
+
+
+async def _find_nearest_roll_cmd(channel, embed_message, *, after_id=0):
+    """Nearest -roll command before this embed (any author), after the game floor."""
+    floor = int(after_id or 0)
     async for msg in channel.history(limit=50, before=embed_message):
+        if floor and msg.id <= floor:
+            break
         if is_roll_command(msg.content):
             return msg
     return None
+
+
+async def _find_cmd_before_embed(channel, embed_message, cmd_id, *, after_id=0):
+    """Return the -roll message with cmd_id if it sits before this embed and after floor."""
+    if not cmd_id:
+        return None
+    floor = int(after_id or 0)
+    if floor and cmd_id <= floor:
+        return None
+    async for msg in channel.history(limit=50, before=embed_message):
+        if floor and msg.id <= floor:
+            break
+        if msg.id == cmd_id:
+            return msg if is_roll_command(msg.content) else None
+    return None
+
+
+async def _roll_cmd_from_reference(channel, embed_message, *, after_id=0):
+    """Prefer Discord reply reference when the casino bot replies to -roll."""
+    ref = getattr(embed_message, "reference", None)
+    if ref is None:
+        return None
+    ref_id = getattr(ref, "message_id", None)
+    if not ref_id:
+        return None
+    floor = int(after_id or 0)
+    if floor and ref_id <= floor:
+        return None
+    resolved = getattr(ref, "resolved", None)
+    if resolved is not None and not isinstance(resolved, discord.DeletedReferencedMessage):
+        if is_roll_command(getattr(resolved, "content", None)):
+            return resolved
+        return None
+    try:
+        msg = await channel.fetch_message(ref_id)
+    except (discord.NotFound, discord.HTTPException):
+        return None
+    return msg if is_roll_command(msg.content) else None
 
 
 async def _find_user_roll_cmd(channel, embed_message, form):
@@ -516,15 +575,22 @@ async def _find_user_roll_cmd(channel, embed_message, form):
     expected_id = _next_expected_user_roll_id(state)
     ticket_user_id = form["ticket_user_id"]
     bot_first_id = state.get("bot_first_embed_id")
+    floor = _roll_cmd_floor_id(state)
 
     if expected_id is not None:
+        if floor and expected_id <= floor:
+            return None
         async for msg in channel.history(limit=50, before=embed_message):
+            if floor and msg.id <= floor:
+                break
             if msg.id == expected_id:
                 return msg if is_roll_command(msg.content) else None
         return None
 
     candidates = []
     async for msg in channel.history(limit=50, before=embed_message):
+        if floor and msg.id <= floor:
+            break
         if bot_first_id and msg.id <= bot_first_id:
             break
         if not is_roll_command(msg.content):
@@ -535,6 +601,46 @@ async def _find_user_roll_cmd(channel, embed_message, form):
             continue
         candidates.append(msg)
     return candidates[-1] if candidates else None
+
+
+async def _resolve_roll_cmd_for_embed(channel, embed_message, form, bot_user):
+    """
+    Bind a dice embed to the -roll that caused it.
+
+    Prefer: reply reference → closer of (pending bot -roll, FIFO user pending)
+    → nearest after the game-start floor. Pre-confirm -rolls are never eligible.
+    """
+    state = form["game_state"]
+    floor = _roll_cmd_floor_id(state)
+    ticket_user_id = form["ticket_user_id"]
+
+    ref_cmd = await _roll_cmd_from_reference(channel, embed_message, after_id=floor)
+    if ref_cmd is not None:
+        return ref_cmd
+
+    pending_bot_id = state.get("pending_bot_roll_cmd_id")
+    bot_cmd = None
+    if pending_bot_id is not None:
+        bot_cmd = await _find_cmd_before_embed(
+            channel, embed_message, pending_bot_id, after_id=floor
+        )
+
+    user_cmd = await _find_user_roll_cmd(channel, embed_message, form)
+
+    # When both are in flight, the nearer -roll (higher snowflake) owns the embed.
+    if user_cmd is not None and bot_cmd is not None:
+        return bot_cmd if bot_cmd.id > user_cmd.id else user_cmd
+    if bot_cmd is not None:
+        return bot_cmd
+    if user_cmd is not None:
+        return user_cmd
+
+    nearest = await _find_nearest_roll_cmd(channel, embed_message, after_id=floor)
+    if nearest is None:
+        return None
+    if nearest.author.id not in (ticket_user_id, bot_user.id):
+        return None
+    return nearest
 
 
 async def handle_roll_embed(message, form, bot_user, bot):
@@ -561,18 +667,18 @@ async def handle_roll_embed(message, form, bot_user, bot):
     state.setdefault("prefetched_user_totals", [])
     state.setdefault("queued_user_roll_ids", [])
 
-    nearest = await _find_nearest_roll_cmd(message.channel, message)
-    if not nearest:
+    cmd = await _resolve_roll_cmd_for_embed(message.channel, message, form, bot_user)
+    if not cmd or cmd.id <= _roll_cmd_floor_id(state):
         state["consumed_embed_ids"].discard(message.id)
         return
 
     # HARD RULE: whose -roll caused this embed decides the path.
     # A player embed must NEVER be scored as the bot's point.
-    if nearest.author.id == ticket_user_id:
-        await _handle_user_roll_embed(message, form, bot_user, bot, nearest, total)
+    if cmd.author.id == ticket_user_id:
+        await _handle_user_roll_embed(message, form, bot_user, bot, cmd, total)
         return
-    if nearest.author.id == bot_user.id:
-        await _handle_bot_roll_embed(message, form, bot_user, bot, nearest, total)
+    if cmd.author.id == bot_user.id:
+        await _handle_bot_roll_embed(message, form, bot_user, bot, cmd, total)
         return
 
     state["consumed_embed_ids"].discard(message.id)
@@ -583,6 +689,10 @@ async def _handle_user_roll_embed(message, form, bot_user, bot, cmd, total):
     ticket_user_id = form["ticket_user_id"]
 
     if form.get("match_settled"):
+        return
+
+    # Pre-confirm -rolls are never part of this match.
+    if cmd.id <= _roll_cmd_floor_id(state):
         return
 
     # Embed arrived while previous pair is scoring, or for a roll queued for
@@ -645,6 +755,10 @@ async def _handle_user_roll_embed(message, form, bot_user, bot, cmd, total):
 async def _handle_bot_roll_embed(message, form, bot_user, bot, cmd, total):
     state = form["game_state"]
     if form.get("match_settled") or state.get("scoring"):
+        return
+
+    # Pre-confirm -rolls are never part of this match.
+    if cmd.id <= _roll_cmd_floor_id(state):
         return
 
     # Only accept the embed for the -roll we actually just sent
@@ -801,6 +915,7 @@ async def start_game(channel, form, bot_user, bot=None):
     form.pop("match_settled", None)
     form.pop("winnings_recorded", None)
     form.pop("settled_bets", None)
+    form.pop("settle_ledger", None)
     form.pop("hold_stake_deducted", None)
     # Keep match_fair_edge from funding for this match; otherwise allow a fresh edge.
     if form.get("pending_wager_usd") is None and form.get("pending_hold_deduct") is None:
@@ -893,6 +1008,8 @@ async def start_game(channel, form, bot_user, bot=None):
         gamemode = "lead"
     is_lead = gamemode == "lead"
     self_score, adder_score = (1, 0) if is_lead else (0, 0)
+    # Ignore any -roll / embed pairing at or before this watermark (pre-confirm noise).
+    roll_floor_id = await _channel_latest_message_id(channel)
     form["game_state"] = {
         "game_type": "dice",
         "first_to": first_to,
@@ -918,6 +1035,7 @@ async def start_game(channel, form, bot_user, bot=None):
         "bot_roll_in_flight": False,
         "pending_bot_roll_cmd_id": None,
         "scoring": False,
+        "roll_cmd_floor_id": roll_floor_id,
     }
     if is_lead:
         await send_channel(channel, f"`{self_score}-{adder_score}`")
