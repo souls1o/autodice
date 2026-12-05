@@ -749,6 +749,7 @@ async def poll_ticket_deposit_addresses(bot=None):
     Deduct self hold as soon as incoming crypto is seen (including unconfirmed).
     Uses receipt history ids so a later confirmation does not deduct twice.
     Falls back to `total` balance (mempool included) if history is unavailable.
+    Also credits investor stakes for tracked investor deposit addresses.
     """
     global _deposit_poll_bot
     from bets import deduct_self_hold_on_channel
@@ -760,9 +761,11 @@ async def poll_ticket_deposit_addresses(bot=None):
 
     async with _deposit_poll_lock:
         items = list(_tracked_ticket_addresses.items())
-        if not items:
-            return
-        await _poll_ticket_deposit_addresses_locked(bot, items, deduct_self_hold_on_channel, send_channel)
+        if items:
+            await _poll_ticket_deposit_addresses_locked(
+                bot, items, deduct_self_hold_on_channel, send_channel
+            )
+        await _poll_investor_deposit_addresses_locked(bot)
 
 
 async def _apply_inbound_hold_deduction(bot, address, meta, coin_amount, coin, deduct_fn, send_channel):
@@ -870,6 +873,127 @@ async def _poll_ticket_deposit_addresses_locked(bot, items, deduct_fn, send_chan
         await _apply_inbound_hold_deduction(
             bot, address, meta, received_coin, coin, deduct_fn, send_channel
         )
+
+
+async def _apply_investor_deposit_credit(bot, address, meta, coin_amount, coin):
+    """Credit investor stake from inbound LTC and DM them."""
+    from investors import credit_investor_deposit
+    from message_queue import send_user
+
+    if coin_amount <= 0:
+        return
+    try:
+        price = await get_price_async(coin)
+        usd = round(float(coin_amount) * float(price), 2)
+    except Exception as exc:
+        print(f"[investor_deposit] price failed for {coin}: {exc}")
+        return
+    if usd <= 0:
+        return
+    user_id = int(meta["user_id"])
+    stake = await credit_investor_deposit(
+        user_id,
+        usd,
+        coin_amount=coin_amount,
+        coin=coin,
+        address=address,
+    )
+    if stake <= 0 or bot is None:
+        return
+    try:
+        user = bot.get_user(user_id)
+        if user is None:
+            user = await bot.fetch_user(user_id)
+        if user is not None:
+            await send_user(
+                user,
+                f"📥 Investor deposit `{usd:.2f}` credited "
+                f"(+{coin_amount} {coin.upper()} on `{address}`)\n"
+                f"**Stake:** `${stake:,.2f}`",
+            )
+    except Exception as exc:
+        print(f"[investor_deposit] DM failed for {user_id}: {exc}")
+
+
+async def _poll_investor_deposit_addresses_locked(bot):
+    """Poll investor deposit addresses; credit stake on new receipts / balance bumps."""
+    from investors import _tracked_investor_addresses, hydrate_investor_deposit_trackers
+
+    if not _tracked_investor_addresses:
+        try:
+            await hydrate_investor_deposit_trackers()
+        except Exception as exc:
+            print(f"[investor_deposit] hydrate failed: {exc}")
+
+    items = list(_tracked_investor_addresses.items())
+    if not items:
+        return
+
+    results = await asyncio.gather(
+        *[
+            asyncio.gather(
+                get_apirone_address_receipts(address, meta.get("coin") or "ltc"),
+                get_apirone_address_balance(address, meta.get("coin") or "ltc"),
+                return_exceptions=True,
+            )
+            for address, meta in items
+        ]
+    )
+
+    for (address, meta), pair in zip(items, results):
+        receipts, bal = pair
+        if isinstance(receipts, Exception):
+            print(f"[investor_deposit] receipts failed for {address}: {receipts}")
+            receipts = None
+        if isinstance(bal, Exception):
+            print(f"[investor_deposit] balance failed for {address}: {bal}")
+            bal = None
+
+        coin = meta.get("coin") or "ltc"
+        unit = float(UNITS.get(coin, 1) or 1)
+        seen = meta.get("seen_receipt_ids")
+
+        if receipts is not None:
+            ids = []
+            new_items = []
+            for item in receipts:
+                if not isinstance(item, dict):
+                    continue
+                if str(item.get("type") or "receipt").lower() not in ("receipt", ""):
+                    continue
+                rid = str(item.get("id") or "")
+                if not rid:
+                    continue
+                ids.append(rid)
+                if seen is not None and rid not in seen:
+                    new_items.append(item)
+            if seen is None:
+                meta["seen_receipt_ids"] = set(ids)
+                if bal is not None:
+                    meta["last_balance"] = float(bal)
+                continue
+            seen.update(ids)
+            for item in new_items:
+                smallest = float(item.get("amount") or 0)
+                received_coin = round(smallest / unit, 8) if unit else 0.0
+                await _apply_investor_deposit_credit(
+                    bot, address, meta, received_coin, coin
+                )
+            if bal is not None:
+                meta["last_balance"] = float(bal)
+            continue
+
+        if bal is None:
+            continue
+        last = meta.get("last_balance")
+        if last is None:
+            meta["last_balance"] = float(bal)
+            continue
+        received_coin = round(float(bal) - float(last), 8)
+        meta["last_balance"] = float(bal)
+        if received_coin <= 0:
+            continue
+        await _apply_investor_deposit_credit(bot, address, meta, received_coin, coin)
 
 
 _ACCOUNT_BALANCE_CACHE = None

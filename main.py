@@ -128,6 +128,8 @@ def ensure_auto_post():
 @bot.event
 async def on_ready():
     print(f"✅ Selfbot logged in as {bot.user} (ID: {bot.user.id})")
+    from users import set_self_user_id
+    set_self_user_id(bot.user.id)
     start_send_worker()
     ensure_auto_post()
     if not watchdog.is_running():
@@ -258,17 +260,12 @@ async def on_guild_channel_delete(channel):
 
 @bot.event
 async def on_message(message: discord.Message):
-    # Selfbot: ignore own guild traffic (avoid loops), but allow own DM !commands
-    # and a small set of ticket admin commands (e.g. !forceend).
+    # Selfbot: ignore own non-command chat (avoid loops). Self may use any !command
+    # in DMs and tickets (admin / MM / investor / ticket).
     if message.author == bot.user:
-        content = (message.content or "").strip().lower()
-        if isinstance(message.channel, discord.DMChannel):
-            if not content.startswith("!"):
-                return
-        else:
-            allowed_self = ("!forceend",)
-            if not any(content == c or content.startswith(c + " ") for c in allowed_self):
-                return
+        content = (message.content or "").strip()
+        if not content.startswith("!"):
+            return
 
     try:
         await _handle_message(message)
@@ -289,12 +286,26 @@ async def on_message(message: discord.Message):
 
 async def _handle_message(message: discord.Message):
     if isinstance(message.channel, discord.DMChannel):
+        from users import is_self_or_admin
+
         content = message.content.strip().lower()
+        _is_admin = is_self_or_admin(message.author.id, bot)
 
         if content == "!help":
+            from investors import is_active_investor
             from users import user_has_mm_role
             is_mm = await user_has_mm_role(bot, message.author.id, member=message.author)
-            await reply_message(message, build_dm_help_text(message.author.id, is_mm=is_mm))
+            is_investor = await is_active_investor(message.author.id) or _is_admin
+            await reply_message(
+                message,
+                build_dm_help_text(
+                    message.author.id,
+                    is_mm=is_mm,
+                    is_investor=is_investor,
+                    # Show admin section for self even if ADMIN_USER_ID differs.
+                    force_admin=_is_admin,
+                ),
+            )
             return
         if content.startswith("!profile"):
             from users import resolve_profile_command
@@ -382,7 +393,7 @@ async def _handle_message(message: discord.Message):
             await reply_message(message, await get_house_balance_text())
             return
 
-        if content == "!stats" and message.author.id == config.ADMIN_USER_ID:
+        if content == "!stats" and _is_admin:
             await reply_message(message, await build_stats_text())
             return
         if content.startswith("!ticket"):
@@ -418,25 +429,51 @@ async def _handle_message(message: discord.Message):
         if content.startswith("!withdraw"):
             parts = message.content.strip().split()
             if len(parts) == 3:
-                from users import mm_withdraw_tip, user_has_mm_role
                 try:
                     float(parts[1])
-                    is_tip_amount = True
+                    is_amount = True
                 except ValueError:
-                    is_tip_amount = parts[1].strip().lower() == "all"
-                if is_tip_amount and await user_has_mm_role(bot, message.author.id, member=message.author):
-                    try:
-                        ok, text = await asyncio.wait_for(
-                            mm_withdraw_tip(message.author.id, parts[1], parts[2]),
-                            timeout=20.0,
-                        )
-                    except Exception as exc:
-                        print(f"[dm] !withdraw (tip) failed: {exc}")
-                        await reply_message(message, "❌ Withdraw failed (timeout or error).")
+                    is_amount = parts[1].strip().lower() == "all"
+                if is_amount:
+                    from investors import is_active_investor, investor_withdraw
+                    from users import mm_withdraw_tip, user_has_mm_role
+
+                    # Active investors: stake withdraw takes priority on 3-arg form.
+                    if await is_active_investor(message.author.id):
+                        try:
+                            _ok, text = await asyncio.wait_for(
+                                investor_withdraw(
+                                    message.author.id, parts[1], parts[2]
+                                ),
+                                timeout=20.0,
+                            )
+                        except Exception as exc:
+                            print(f"[dm] !withdraw (invest) failed: {exc}")
+                            await reply_message(
+                                message, "❌ Withdraw failed (timeout or error)."
+                            )
+                            return
+                        await reply_message(message, text)
                         return
-                    await reply_message(message, text)
-                    return
-            if message.author.id == config.ADMIN_USER_ID:
+                    if await user_has_mm_role(
+                        bot, message.author.id, member=message.author
+                    ):
+                        try:
+                            _ok, text = await asyncio.wait_for(
+                                mm_withdraw_tip(
+                                    message.author.id, parts[1], parts[2]
+                                ),
+                                timeout=20.0,
+                            )
+                        except Exception as exc:
+                            print(f"[dm] !withdraw (tip) failed: {exc}")
+                            await reply_message(
+                                message, "❌ Withdraw failed (timeout or error)."
+                            )
+                            return
+                        await reply_message(message, text)
+                        return
+            if _is_admin:
                 from services import admin_withdraw_usd
                 if len(parts) < 4:
                     await reply_message(
@@ -460,10 +497,94 @@ async def _handle_message(message: discord.Message):
                 return
             await reply_message(
                 message,
-                "Usage: `!withdraw <usd_amount|all> <ltc_address>` *(MM tip balance)*",
+                "Usage: `!withdraw <usd_amount|all> <ltc_address>` "
+                "*(investor stake or MM tip)*",
             )
             return
-        if message.author.id == config.ADMIN_USER_ID and (
+        if content == "!invest":
+            from investors import add_investor, ensure_investor_deposit_address, is_active_investor
+
+            try:
+                if _is_admin and not await is_active_investor(message.author.id):
+                    await add_investor(message.author.id)
+                _ok, text = await asyncio.wait_for(
+                    ensure_investor_deposit_address(message.author.id),
+                    timeout=15.0,
+                )
+            except Exception as exc:
+                print(f"[dm] !invest failed: {exc}")
+                await reply_message(
+                    message, "❌ Could not load investor deposit (timeout or error)."
+                )
+                return
+            await reply_message(message, text)
+            return
+        if _is_admin and (
+            content == "!addinvestor" or content.startswith("!addinvestor ")
+        ):
+            from investors import add_investor
+            from users import parse_discord_user_id
+
+            parts = message.content.strip().split(maxsplit=1)
+            if len(parts) < 2:
+                await reply_message(message, "Usage: `!addinvestor <user_id|@mention>`")
+                return
+            try:
+                target_id = parse_discord_user_id(parts[1], mentions=message.mentions)
+            except (TypeError, ValueError):
+                await reply_message(message, "❌ Invalid user id / mention.")
+                return
+            try:
+                _ok, text = await asyncio.wait_for(add_investor(target_id), timeout=8.0)
+            except Exception as exc:
+                print(f"[dm] !addinvestor failed: {exc}")
+                await reply_message(message, "❌ Could not add investor (database timeout).")
+                return
+            await reply_message(message, text)
+            return
+        if _is_admin and (
+            content == "!removeinvestor" or content.startswith("!removeinvestor ")
+        ):
+            from investors import remove_investor
+            from users import parse_discord_user_id
+
+            parts = message.content.strip().split(maxsplit=1)
+            if len(parts) < 2:
+                await reply_message(
+                    message, "Usage: `!removeinvestor <user_id|@mention>`"
+                )
+                return
+            try:
+                target_id = parse_discord_user_id(parts[1], mentions=message.mentions)
+            except (TypeError, ValueError):
+                await reply_message(message, "❌ Invalid user id / mention.")
+                return
+            try:
+                _ok, text = await asyncio.wait_for(
+                    remove_investor(target_id), timeout=8.0
+                )
+            except Exception as exc:
+                print(f"[dm] !removeinvestor failed: {exc}")
+                await reply_message(
+                    message, "❌ Could not remove investor (database timeout)."
+                )
+                return
+            await reply_message(message, text)
+            return
+        if _is_admin and content == "!investors":
+            from investors import build_investors_list_text
+
+            try:
+                text = await asyncio.wait_for(build_investors_list_text(), timeout=12.0)
+            except Exception as exc:
+                print(f"[dm] !investors failed: {exc}")
+                await reply_message(
+                    message, "❌ Could not load investors (timeout or error)."
+                )
+                return
+            await reply_message(message, text)
+            return
+        if _is_admin and (
             content == "!ban" or content.startswith("!ban ")
         ):
             from users import ban_user, parse_discord_user_id
@@ -488,7 +609,7 @@ async def _handle_message(message: discord.Message):
                 return
             await reply_message(message, text)
             return
-        if message.author.id == config.ADMIN_USER_ID and (
+        if _is_admin and (
             content == "!unban" or content.startswith("!unban ")
         ):
             from users import parse_discord_user_id, unban_user
@@ -510,7 +631,7 @@ async def _handle_message(message: discord.Message):
                 return
             await reply_message(message, text)
             return
-        if message.author.id == config.ADMIN_USER_ID and content.startswith("!add-wager"):
+        if _is_admin and content.startswith("!add-wager"):
             # Usage: !add-wager <amount> [user_id|@mention]
             from users import admin_add_wager, parse_discord_user_id
             parts = message.content.strip().split()
@@ -547,19 +668,19 @@ async def _handle_message(message: discord.Message):
                 return
             await reply_message(message, text)
             return
-        if message.content == "!wallet" and message.author.id == config.ADMIN_USER_ID:
+        if message.content == "!wallet" and _is_admin:
             wallets = await get_wallets()
             lines = ["**Wallets:**"]
             for w in wallets.get("wallets", []):
                 lines.append(f"**{w['currency'].upper()}:** `{w['address']}` | Balance: {w.get('balance', 0)}")
             await reply_message(message, "\n".join(lines))
             return
-        if message.content.strip().lower() == "!toggle maintenance" and message.author.id == config.ADMIN_USER_ID:
+        if message.content.strip().lower() == "!toggle maintenance" and _is_admin:
             enabled = toggle_maintenance()
             status = "enabled" if enabled else "disabled"
             await reply_message(message, f"Maintenance mode is {status}.")
             return
-        if message.author.id == config.ADMIN_USER_ID and message.content.strip().lower().startswith("!setchannel"):
+        if _is_admin and message.content.strip().lower().startswith("!setchannel"):
             parts = message.content.strip().split(maxsplit=1)
             if len(parts) < 2:
                 await reply_message(message, "Usage: `!setchannel <channel_id>`")

@@ -27,7 +27,6 @@ GAME_NUMBER_PATTERN = re.compile(r"Game\s*#\s*(\d+)", re.IGNORECASE)
 GAME_NUMBER_SCAN_LIMIT = 10
 GAME_NUMBER_SCAN_TIMEOUT = 5.0
 _game_number_lock = asyncio.Lock()
-_last_assigned_game_number = None
 
 
 def _parse_game_number(content):
@@ -63,8 +62,8 @@ def _game_number_from_message(message):
 
 async def _read_latest_logged_game_number(guild, bot=None):
     """
-    Most recent `Game #N` in GAME_LOG_CHANNEL (newest-first history).
-    Read-only — never posts to the log channel.
+    Highest `Game #N` found in the last GAME_NUMBER_SCAN_LIMIT messages of
+    GAME_LOG_CHANNEL. Fresh Discord history every call — never posts there.
     """
     channel = None
     if guild is not None:
@@ -80,11 +79,14 @@ async def _read_latest_logged_game_number(guild, bot=None):
         return None
 
     async def _scan():
+        best = None
         async for message in channel.history(limit=GAME_NUMBER_SCAN_LIMIT):
             game_num = _game_number_from_message(message)
-            if game_num is not None:
-                return game_num
-        return None
+            if game_num is None:
+                continue
+            if best is None or game_num > best:
+                best = game_num
+        return best
 
     try:
         return await asyncio.wait_for(_scan(), timeout=GAME_NUMBER_SCAN_TIMEOUT)
@@ -98,19 +100,13 @@ async def _read_latest_logged_game_number(guild, bot=None):
 
 async def get_next_game_number(guild, bot=None):
     """
-    Next id = latest Game # scanned from the log channel + 1.
-    In-process floor avoids duplicate #s when concurrent tickets end before the
-    log channel is updated (we never post there).
+    Always rescan the log channel (last 10 msgs) and return that Game # + 1.
+    No in-process cache — ticket announces never update the log channel.
     """
-    global _last_assigned_game_number
     async with _game_number_lock:
         logged = await _read_latest_logged_game_number(guild, bot)
-        floor = max(logged or 0, _last_assigned_game_number or 0)
-        next_num = floor + 1
-        _last_assigned_game_number = next_num
-        print(
-            f"[game_num] logged={logged} floor={floor} → next=#{next_num}"
-        )
+        next_num = int(logged or 0) + 1
+        print(f"[game_num] scanned last {GAME_NUMBER_SCAN_LIMIT} → logged={logged} next=#{next_num}")
         return next_num
 
 
@@ -378,6 +374,12 @@ async def _flush_settle_ledger(channel, form, self_won, bot):
         except Exception as exc:
             await _report_end_game("credit_mm_tip", exc, bot, channel)
 
+    try:
+        from investors import apply_investor_pnl
+        await apply_investor_pnl(self_won, form)
+    except Exception as exc:
+        await _report_end_game("investor_pnl", exc, bot, channel)
+
     form.pop("settle_ledger", None)
 
 
@@ -574,6 +576,10 @@ async def finalize_rerun(channel, form, bot_user):
     form.pop("player_confirmed", None)
     form["confirm_text"] = build_confirm_text(channel, form, bot_user)
     await send_channel(channel, form["confirm_text"])
+    # Prefer MM who confirmed the last game; fall back to funds recipient.
+    mm_id = form.get("game_confirmer_user_id") or form.get("funds_recipient_id")
+    if mm_id:
+        await send_channel(channel, f"<@{mm_id}>")
     save_session_from_form(channel.id, form)
     return True
 
@@ -627,6 +633,7 @@ async def start_new_form_from_yes(channel, form, bot_user, bot=None):
     ticket_user_id = form["ticket_user_id"]
     payout_address = form.get("payout_address")
     funds_recipient_id = form.get("funds_recipient_id")
+    game_confirmer_user_id = form.get("game_confirmer_user_id")
 
     active_forms.pop(channel.id, None)
     session = get_ticket_session(channel.id)
@@ -642,6 +649,9 @@ async def start_new_form_from_yes(channel, form, bot_user, bot=None):
         new_form["payout_address"] = payout_address
     if funds_recipient_id:
         new_form["funds_recipient_id"] = funds_recipient_id
+    if game_confirmer_user_id:
+        new_form["game_confirmer_user_id"] = game_confirmer_user_id
+        session["game_confirmer_user_id"] = game_confirmer_user_id
     active_forms[channel.id] = new_form
     from users import attach_user_to_form
     await attach_user_to_form(new_form)

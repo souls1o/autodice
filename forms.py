@@ -68,12 +68,13 @@ COIN_ADDRESS_COMMANDS = {
 TICKET_COMMANDS = frozenset({
     "!ltc", "!eth", "!sol",
     "!restart", "!hold", "!profile", "!rerun", "!cancel",
-    "!clearhold", "!sethold", "!setbet", "!setplayer", "!changebet", "!changeplayer",
+    "!clearhold", "!sethold", "!setaddy", "!setbet", "!setplayer", "!changebet", "!changeplayer",
     "!tip", "!withdraw",
     "!forceend",
 })
-TICKET_CMD_COOLDOWN_SECONDS = 3.0
-_ticket_cmd_cooldown = {}  # (channel_id, user_id) -> monotonic timestamp
+TICKET_CMD_COOLDOWN_SECONDS = 1.0
+# (channel_id, user_id) -> (last_cmd, monotonic timestamp)
+_ticket_cmd_cooldown = {}
 
 DM_GAMEMODES_TEXT = """**🎲 Dice Gamemodes**
 1. **I Win ALL 7's** — FT3 → 2x | FT5 → 3x Bet
@@ -92,7 +93,7 @@ def build_dm_gamemodes_text():
     return DM_GAMEMODES_TEXT
 
 
-def build_dm_help_text(user_id, *, is_mm=False):
+def build_dm_help_text(user_id, *, is_mm=False, is_investor=False, force_admin=False):
     lines = [
         "**📖 Commands**",
         "`!help` — show this list",
@@ -113,21 +114,33 @@ def build_dm_help_text(user_id, *, is_mm=False):
         "`!restart` — restart form to change rules (not during an active game)",
         "`!cancel` — cancel and payout winnings if any",
     ]
+    if is_investor:
+        lines.extend([
+            "",
+            "**📈 Investor**",
+            "`!invest` — personal LTC deposit address + current stake",
+            "`!withdraw <usd|all> <ltc_address>` — withdraw from investor stake",
+        ])
     if is_mm:
         lines.extend([
             "",
             "**💰 MM commands**",
             "`!tip` — view tip balance (1% of player wager on self wins)",
-            "`!withdraw <usd|all> <ltc_address>` — withdraw tip balance",
+            "`!withdraw <usd|all> <ltc_address>` — withdraw tip balance"
+            + (" *(investors: stake withdraw takes priority)*" if is_investor else ""),
             "`!clearhold` [@user|id] — clear both holds, or only the mentioned side",
             "`!sethold <@user|id> <usd>` — set self or player hold to an amount",
+            "`!setaddy <ltc_address>` — set the address crypto is sent to",
             "`!forceend <@user|id>` — force-finish stuck match; award that winner",
         ])
-    if user_id == config.ADMIN_USER_ID:
+    if force_admin or user_id == config.ADMIN_USER_ID:
         lines.extend([
             "",
             "**🔧 Admin**",
             "`!stats` — wagered, profit, games, and house balance",
+            "`!addinvestor <user>` — whitelist an investor",
+            "`!removeinvestor <user>` — deactivate an investor",
+            "`!investors` — list investor stakes",
             "`!ban <user_id>` — ban a user from tickets / !setplayer",
             "`!unban <user_id>` — remove a ban",
             "`!add-wager <amount> [user]` — add wagered (updates level/perks/rakeback)",
@@ -187,6 +200,9 @@ def is_cf_command(content):
 def member_has_listen_role(member):
     if member is None:
         return False
+    from users import is_self_or_admin
+    if is_self_or_admin(getattr(member, "id", None)):
+        return True
     if getattr(member, "id", None) in LISTEN_USER_IDS:
         return True
     roles = getattr(member, "roles", None) or []
@@ -196,6 +212,9 @@ def member_has_listen_role(member):
 def member_has_funds_recipient_role(member):
     if member is None:
         return False
+    from users import is_self_or_admin
+    if is_self_or_admin(getattr(member, "id", None)):
+        return True
     if getattr(member, "id", None) in (config.FUNDS_RECIPIENT_USER_IDS or []):
         return True
     roles = getattr(member, "roles", None) or []
@@ -681,7 +700,8 @@ async def ask_next_step(channel, bot_user):
 
     await safe_channel_send(channel, question_text, form=form)
     if q["type"] == "listen_confirm":
-        mm_id = form.get("funds_recipient_id")
+        # Prefer MM who confirmed the last game; fall back to funds recipient.
+        mm_id = form.get("game_confirmer_user_id") or form.get("funds_recipient_id")
         if mm_id:
             await send_channel(channel, f"<@{mm_id}>")
 
@@ -766,16 +786,24 @@ async def handle_ticket_command(message, bot_user, bot=None):
             return True
         await handle_sethold_command(message, bot_user)
         return True
+    if cmd == "!setaddy":
+        from users import user_has_mm_role
+        if not await user_has_mm_role(bot, message.author.id, member=message.author):
+            await send_channel(message.channel, "❌ MM only command.")
+            return True
+        await handle_setaddy_command(message, bot_user)
+        return True
 
     if content not in TICKET_COMMANDS and cmd not in TICKET_COMMANDS:
         return False
 
     key = (message.channel.id, message.author.id)
     now = time.monotonic()
-    last = _ticket_cmd_cooldown.get(key, 0.0)
-    if now - last < TICKET_CMD_COOLDOWN_SECONDS:
-        return True  # swallow spam without running the command
-    _ticket_cmd_cooldown[key] = now
+    last_cmd, last_at = _ticket_cmd_cooldown.get(key, (None, 0.0))
+    # Cooldown only when the same command is used twice in a row.
+    if last_cmd == cmd and now - last_at < TICKET_CMD_COOLDOWN_SECONDS:
+        return True  # swallow same-command spam
+    _ticket_cmd_cooldown[key] = (cmd, now)
 
     if content in COIN_ADDRESS_COMMANDS:
         coin = COIN_ADDRESS_COMMANDS[content]
@@ -1037,6 +1065,36 @@ async def handle_sethold_command(message, bot_user):
     await send_channel(
         channel,
         f"❌ Target must be `{bot_user.mention}` (self) or the ticket player.",
+    )
+
+
+async def handle_setaddy_command(message, bot_user):
+    """MM: set the LTC address the bot sends match crypto to."""
+    channel = message.channel
+    form = get_form(channel.id)
+    session = get_ticket_session(channel.id)
+    parts = message.content.strip().split(maxsplit=1)
+    raw = parts[1].strip() if len(parts) >= 2 else ""
+    if not raw:
+        await send_channel(channel, "Usage: `!setaddy <ltc_address>`")
+        return
+
+    address = extract_crypto_address(raw, "ltc")
+    if not address:
+        await send_channel(channel, "❌ Invalid LTC address.")
+        return
+
+    if form:
+        form["payout_address"] = address
+        form["funds_recipient_id"] = message.author.id
+        save_session_from_form(channel.id, form)
+    else:
+        session["payout_address"] = address
+        session["funds_recipient_id"] = message.author.id
+
+    await send_channel(
+        channel,
+        f"✅ Payout address set to `{address}` by {message.author.mention}.",
     )
 
 

@@ -321,11 +321,28 @@ async def handle_user_roll(message, form, bot_user):
             _queue_user_roll(state, message.id)
         return
 
-    # True early / off-turn rolls stay ignored.
-    if not _user_can_accept_rolls(state, bot_user.id):
+    if _user_can_accept_rolls(state, bot_user.id):
+        _accept_user_roll(state, message.id, ticket_user_id)
         return
 
-    _accept_user_roll(state, message.id, ticket_user_id)
+    # Player rolled while self is still sending/awaiting its casino embed.
+    # Queue it so bot-first pairing activates after the bot embed lands —
+    # do NOT drop these (send-queue delay used to make them vanish).
+    waiting_on_bot = (
+        state.get("bot_roll_in_flight")
+        or state.get("pending_bot_roll_cmd_id") is not None
+        or (
+            state.get("waiting_for_embed")
+            and state.get("roll_initiator_id") == bot_user.id
+        )
+        or (
+            is_bot_turn(state)
+            and state.get("pending_bot_total") is None
+            and not state.get("awaiting_user_after_bot")
+        )
+    )
+    if waiting_on_bot and not form.get("match_settled"):
+        _queue_user_roll(state, message.id)
 
 
 def _reset_round_state(state, ticket_user_id=None, bot_user_id=None):

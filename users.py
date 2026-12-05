@@ -532,7 +532,9 @@ async def resolve_profile_command(requester_id, raw_args=None, *, mentions=None)
         except (TypeError, ValueError):
             return None, "❌ Invalid user id / mention."
         is_self = int(target_id) == int(requester_id)
-        is_admin = int(requester_id) == config.ADMIN_USER_ID
+        is_admin = int(requester_id) == config.ADMIN_USER_ID or is_self_or_admin(
+            requester_id
+        )
         show_rakeback = is_self or is_admin
         text = await build_profile_text(
             target_id,
@@ -548,9 +550,46 @@ async def resolve_profile_command(requester_id, raw_args=None, *, mentions=None)
     return text, None
 
 
+_SELF_USER_ID = None
+
+
+def set_self_user_id(user_id):
+    """Remember the logged-in selfbot id for permission checks without a bot ref."""
+    global _SELF_USER_ID
+    try:
+        _SELF_USER_ID = int(user_id)
+    except (TypeError, ValueError):
+        _SELF_USER_ID = None
+
+
+def is_self_or_admin(user_id, bot=None):
+    """True for ADMIN_USER_ID or the logged-in selfbot account."""
+    import config
+
+    try:
+        uid = int(user_id)
+    except (TypeError, ValueError):
+        return False
+    if uid == int(config.ADMIN_USER_ID):
+        return True
+    if _SELF_USER_ID is not None and uid == _SELF_USER_ID:
+        return True
+    bot_user = getattr(bot, "user", None) if bot is not None else None
+    if bot_user is not None:
+        try:
+            return uid == int(bot_user.id)
+        except (TypeError, ValueError):
+            return False
+    return False
+
+
 async def user_has_mm_role(bot, user_id, *, member=None):
     """True if user has the MM tip / funds-recipient role (or is an allowed funds user)."""
     import config
+
+    # Self / admin can use every MM command.
+    if is_self_or_admin(user_id, bot):
+        return True
 
     role_ids = set(config.FUNDS_RECIPIENT_ROLE_IDS or [])
     if getattr(config, "MM_TIP_ROLE_ID", None):
@@ -881,7 +920,7 @@ async def is_user_banned(discord_id):
     return bool(doc)
 
 
-async def ban_user(discord_id, *, banned_by=None):
+async def ban_user(discord_id, *, banned_by=None, bot=None):
     """Ban a user. Returns (ok, message)."""
     import config
 
@@ -889,8 +928,8 @@ async def ban_user(discord_id, *, banned_by=None):
         uid = int(discord_id)
     except (TypeError, ValueError):
         return False, "❌ Invalid user id."
-    if uid == config.ADMIN_USER_ID:
-        return False, "❌ Cannot ban the admin."
+    if is_self_or_admin(uid, bot) or uid == int(config.ADMIN_USER_ID):
+        return False, "❌ Cannot ban the admin / self."
     now = datetime.utcnow()
     existing = await bans_collection.find_one({"_id": _user_id(uid)})
     if existing:
@@ -954,6 +993,7 @@ def build_mm_ticket_commands_dm():
         "`!profile` [user_id] — wagered, profit, level & perks\n"
         "`!setbet <usd>` — set bet (not during an active match)\n"
         "`!setplayer <@user|id>` — set ticket player (not during an active match)\n"
+        "`!setaddy <ltc_address>` — set the address crypto is sent to\n"
         "`!rerun` — rerun last completed match (new bet amount)\n"
         "`!restart` — restart form to change rules (not during an active game)\n"
         "`!cancel` — cancel and payout winnings if any"
