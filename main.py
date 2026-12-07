@@ -1,6 +1,7 @@
 import discord
 from discord.ext import commands, tasks
 import asyncio
+import time
 import config
 from forms import (
     build_dm_gamemodes_text,
@@ -35,6 +36,7 @@ from state import (
 
 bot = commands.Bot(command_prefix="!", self_bot=True)
 _auto_post_index = 0
+_last_auto_post_at = 0.0  # monotonic; blocks reconnect/restart spam
 
 
 def next_auto_post_message():
@@ -87,7 +89,16 @@ async def resolve_auto_post_channel():
     return channel
 
 
-async def send_auto_post():
+async def send_auto_post(*, force=False):
+    global _last_auto_post_at
+    now = time.monotonic()
+    interval = float(getattr(config, "AUTO_POST_INTERVAL", 300) or 300)
+    # Reconnects / on_ready restarts used to fire an ad immediately — enforce gap.
+    if not force and _last_auto_post_at and (now - _last_auto_post_at) < interval:
+        remaining = interval - (now - _last_auto_post_at)
+        print(f"[auto_post] skipped (cooldown {remaining:.0f}s left)")
+        return
+
     channel = await resolve_auto_post_channel()
     if channel is None:
         channel_id = get_auto_post_channel_id()
@@ -103,6 +114,7 @@ async def send_auto_post():
     content = next_auto_post_message()
     try:
         await send_channel(channel, content)
+        _last_auto_post_at = time.monotonic()
     except (discord.NotFound, discord.Forbidden) as exc:
         print(f"[auto_post] send failed in #{getattr(channel, 'name', '?')} (`{channel.id}`): {exc}")
         if is_auto_post_channel_manual():
@@ -114,6 +126,7 @@ async def send_auto_post():
         print(f"[auto_post] switched to #{fallback.name} (`{fallback.id}`)")
         try:
             await send_channel(fallback, content)
+            _last_auto_post_at = time.monotonic()
         except (discord.NotFound, discord.Forbidden) as retry_exc:
             print(f"[auto_post] fallback send failed: {retry_exc}")
 
@@ -121,8 +134,12 @@ async def send_auto_post():
 def ensure_auto_post():
     if auto_post.is_running():
         return
-    auto_post.start()
-    print("[auto_post] task started")
+    try:
+        auto_post.start()
+        print("[auto_post] task started")
+    except RuntimeError as exc:
+        # Already started / racing another ensure — ignore.
+        print(f"[auto_post] start skipped: {exc}")
 
 
 @bot.event
@@ -131,6 +148,7 @@ async def on_ready():
     from users import set_self_user_id
     set_self_user_id(bot.user.id)
     start_send_worker()
+    # Only ensure the loop is alive — do not post here (loop handles cadence).
     ensure_auto_post()
     if not watchdog.is_running():
         watchdog.start()
@@ -180,6 +198,7 @@ async def on_disconnect():
 @bot.event
 async def on_resumed():
     print("✅ Session resumed")
+    # Keep the loop alive only — cooldown in send_auto_post prevents ad spam.
     ensure_auto_post()
 
 
@@ -198,6 +217,9 @@ async def auto_post():
 @auto_post.before_loop
 async def before_auto_post():
     await bot.wait_until_ready()
+    # First iteration of tasks.loop runs immediately after before_loop.
+    # Wait a full interval first so reconnect restarts don't blast an ad.
+    await asyncio.sleep(float(getattr(config, "AUTO_POST_INTERVAL", 300) or 300))
 
 
 @auto_post.error
