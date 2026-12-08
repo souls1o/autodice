@@ -208,7 +208,12 @@ async def set_investor_stake(discord_id, stake_usd):
 
 
 def _ledger_pnl_batches(events):
-    """Collapse per-investor pnl rows into one settlement (same game)."""
+    """
+    Collapse multi-investor pnl rows from the same settlement into one game.
+
+    Never merge two rows for the same user — consecutive games can share the
+    same house_pnl / channel and would otherwise be under-counted.
+    """
     batches = []
     i = 0
     n = len(events)
@@ -224,6 +229,11 @@ def _ledger_pnl_batches(events):
             house_pnl = 0.0
         channel_id = e.get("channel_id")
         t0 = e.get("created_at") or datetime.utcnow()
+        users = set()
+        try:
+            users.add(int(e.get("user_id")))
+        except (TypeError, ValueError):
+            pass
         j = i + 1
         while j < n:
             nxt = events[j]
@@ -237,16 +247,61 @@ def _ledger_pnl_batches(events):
                 break
             if channel_id is not None and nxt.get("channel_id") != channel_id:
                 break
+            try:
+                nxt_uid = int(nxt.get("user_id"))
+            except (TypeError, ValueError):
+                break
+            # Same user => different game (or duplicate), do not merge.
+            if nxt_uid in users:
+                break
             t1 = nxt.get("created_at") or t0
             try:
-                if abs((t1 - t0).total_seconds()) > 120:
+                if abs((t1 - t0).total_seconds()) > 30:
                     break
             except Exception:
                 break
+            users.add(nxt_uid)
             j += 1
         batches.append(("pnl", house_pnl, events[i:j]))
         i = j
     return batches
+
+
+def _infer_starting_bankroll_from_first_game(replay_events, first_funding_amount):
+    """
+    Infer house bankroll immediately before the anchor deposit using the first
+    post-deposit game's recorded house_usd and house_pnl.
+
+    Even when house_usd was the buggy post-result Apirone balance:
+      pre_result ≈ house_usd - house_pnl
+      B0 ≈ pre_result - deposits_before_that_game
+    """
+    deposits_before_game = 0.0
+    for event in replay_events:
+        if event.get("type") == "deposit":
+            try:
+                deposits_before_game += round(float(event.get("amount") or 0), 2)
+            except (TypeError, ValueError):
+                pass
+            continue
+        if event.get("type") != "pnl":
+            continue
+        try:
+            house_usd = float(event.get("house_usd"))
+            house_pnl = float(event.get("house_pnl"))
+        except (TypeError, ValueError):
+            return None, "first game missing house_usd/house_pnl"
+        if house_usd <= 0:
+            return None, "first game house_usd invalid"
+        pre_result = round(house_usd - house_pnl, 2)
+        # deposits_before_game includes the anchor deposit and any tops-ups
+        # before this first PnL.
+        b0 = round(pre_result - deposits_before_game, 2)
+        return b0, (
+            f"first game reverse (pre `{_fmt_money(pre_result)}` − "
+            f"deposits `{_fmt_money(deposits_before_game)}`)"
+        )
+    return None, "no post-deposit pnl found"
 
 
 async def rebuild_investor_stakes_from_ledger(starting_bankroll=None):
@@ -257,16 +312,16 @@ async def rebuild_investor_stakes_from_ledger(starting_bankroll=None):
     Replay is anchored at the first positive investor deposit so pre-investor
     house wins/losses do not distort later ownership math.
 
-    If starting_bankroll is omitted, infer the house bankroll immediately
-    before that first investor deposit so the replayed pool ends at the live
-    Apirone house balance (assumes Apirone moved only via these flows).
+    If starting_bankroll is omitted, infer it from the first post-deposit game's
+    recorded house balance (not live Apirone), so early losses cannot zero the
+    pool and accidentally restart ownership at a later top-up.
     """
     from services import get_house_balance_usd
 
     async with _investor_lock:
         events = await investor_ledger_collection.find(
             {"type": {"$in": ["deposit", "withdraw", "pnl"]}}
-        ).sort("created_at", 1).to_list(None)
+        ).sort([("created_at", 1), ("_id", 1)]).to_list(None)
 
         if not events:
             return False, "❌ No investor ledger events to replay."
@@ -288,44 +343,34 @@ async def rebuild_investor_stakes_from_ledger(starting_bankroll=None):
             return False, "❌ No positive investor deposit found in the ledger."
 
         replay_events = events[first_funding_idx:]
-        batches = _ledger_pnl_batches(events)
-        deposit_sum = 0.0
-        withdraw_sum = 0.0  # ledger amounts are negative
-        unique_pnl_sum = 0.0
         replay_batches = _ledger_pnl_batches(replay_events)
-        for item in replay_batches:
-            if item[0] == "single":
-                e = item[1]
-                amt = float(e.get("amount") or 0)
-                if e.get("type") == "deposit":
-                    deposit_sum += amt
-                elif e.get("type") == "withdraw":
-                    withdraw_sum += amt
-            else:
-                unique_pnl_sum += float(item[1])
+        game_pnl_count = sum(1 for x in replay_batches if x[0] == "pnl")
 
         apirone = round(float(await get_house_balance_usd(fresh=True) or 0), 2)
         inferred = False
+        infer_note = "manual"
         if starting_bankroll is None:
-            # apirone ≈ B0 + deposits + withdraws(neg) + Σhouse_pnl
-            # where B0 is the house bankroll immediately before the first
-            # investor deposit included in this replay.
-            starting_bankroll = round(
-                apirone - deposit_sum - withdraw_sum - unique_pnl_sum, 2
+            starting_bankroll, infer_note = _infer_starting_bankroll_from_first_game(
+                replay_events, first_funding_amount
             )
+            if starting_bankroll is None:
+                return False, (
+                    f"❌ Could not infer starting bankroll ({infer_note}). "
+                    f"Pass it explicitly: `!rebuildstakes <usd>`."
+                )
             inferred = True
         else:
             starting_bankroll = round(float(starting_bankroll), 2)
 
         if starting_bankroll < 0:
             return False, (
-                f"❌ Inferred starting bankroll is negative (`{_fmt_money(starting_bankroll)}`). "
-                f"Apirone `{_fmt_money(apirone)}` likely includes non-game flows — "
-                f"pass an explicit start: `!rebuildstakes <usd>`."
+                f"❌ Starting bankroll is negative (`{_fmt_money(starting_bankroll)}`). "
+                f"Pass an explicit start: `!rebuildstakes <usd>`."
             )
 
         bankroll = float(starting_bankroll)
         stakes = {}
+        wiped = False
 
         def _touch(uid):
             uid = int(uid)
@@ -351,13 +396,21 @@ async def rebuild_investor_stakes_from_ledger(starting_bankroll=None):
             snapshot = {
                 uid: stake for uid, stake in stakes.items() if stake > 0
             }
-            if house_pnl == 0 or bankroll <= 0 or not snapshot:
+            if house_pnl == 0:
+                continue
+            if bankroll <= 0 or not snapshot:
+                # Keep moving the house side even if investor stake already hit 0,
+                # so a later top-up does not inherit a wiped 100% ownership path.
+                bankroll = max(0.0, round(bankroll + house_pnl, 2))
+                wiped = True
                 continue
             # Correct share against pre-result reconstructed bankroll.
             for uid, stake in snapshot.items():
                 share = stake / bankroll
                 stakes[uid] = max(0.0, round(stake + house_pnl * share, 2))
             bankroll = max(0.0, round(bankroll + house_pnl, 2))
+            if bankroll <= 0:
+                wiped = True
 
         # Apply rebuilt stakes (create inactive-safe updates for known investors).
         existing = {
@@ -368,13 +421,19 @@ async def rebuild_investor_stakes_from_ledger(starting_bankroll=None):
             "**🔁 Rebuilt investor stakes from ledger**",
             (
                 f"Starting bankroll: `{_fmt_money(starting_bankroll)}`"
-                + (" *(inferred from Apirone)*" if inferred else " *(manual)*")
+                + (f" *({infer_note})*" if inferred else " *(manual)*")
             ),
             f"Anchor deposit: `{_fmt_money(first_funding_amount)}`",
             f"Replayed pool: `{_fmt_money(bankroll)}` · Apirone: `{_fmt_money(apirone)}`",
-            f"Events replayed: `{len(replay_events)}` / `{len(events)}` · Game PnLs: `{sum(1 for x in replay_batches if x[0] == 'pnl')}`",
+            f"Events replayed: `{len(replay_events)}` / `{len(events)}` · Game PnLs: `{game_pnl_count}`",
             "",
         ]
+        if wiped:
+            lines.append(
+                "_Warning: pool hit `$0` during replay — later deposits may look like a fresh start. "
+                "Re-run with `!rebuildstakes <usd>` if the starting bankroll is still wrong._"
+            )
+            lines.append("")
         now = datetime.utcnow()
         all_uids = set(stakes) | set(existing)
         if not all_uids:
