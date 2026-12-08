@@ -254,8 +254,12 @@ async def rebuild_investor_stakes_from_ledger(starting_bankroll=None):
     Rebuild every investor stake by replaying deposits / withdraws / game PnL
     with correct share math (ignores historically wrong stake deltas).
 
-    If starting_bankroll is omitted, infer it so the replayed pool ends at
-    the live Apirone house balance (assumes Apirone moved only via these flows).
+    Replay is anchored at the first positive investor deposit so pre-investor
+    house wins/losses do not distort later ownership math.
+
+    If starting_bankroll is omitted, infer the house bankroll immediately
+    before that first investor deposit so the replayed pool ends at the live
+    Apirone house balance (assumes Apirone moved only via these flows).
     """
     from services import get_house_balance_usd
 
@@ -267,11 +271,29 @@ async def rebuild_investor_stakes_from_ledger(starting_bankroll=None):
         if not events:
             return False, "❌ No investor ledger events to replay."
 
+        first_funding_idx = None
+        first_funding_amount = 0.0
+        for idx, event in enumerate(events):
+            if event.get("type") != "deposit":
+                continue
+            try:
+                amount = round(float(event.get("amount") or 0), 2)
+            except (TypeError, ValueError):
+                continue
+            if amount > 0:
+                first_funding_idx = idx
+                first_funding_amount = amount
+                break
+        if first_funding_idx is None:
+            return False, "❌ No positive investor deposit found in the ledger."
+
+        replay_events = events[first_funding_idx:]
         batches = _ledger_pnl_batches(events)
         deposit_sum = 0.0
         withdraw_sum = 0.0  # ledger amounts are negative
         unique_pnl_sum = 0.0
-        for item in batches:
+        replay_batches = _ledger_pnl_batches(replay_events)
+        for item in replay_batches:
             if item[0] == "single":
                 e = item[1]
                 amt = float(e.get("amount") or 0)
@@ -286,6 +308,8 @@ async def rebuild_investor_stakes_from_ledger(starting_bankroll=None):
         inferred = False
         if starting_bankroll is None:
             # apirone ≈ B0 + deposits + withdraws(neg) + Σhouse_pnl
+            # where B0 is the house bankroll immediately before the first
+            # investor deposit included in this replay.
             starting_bankroll = round(
                 apirone - deposit_sum - withdraw_sum - unique_pnl_sum, 2
             )
@@ -309,7 +333,7 @@ async def rebuild_investor_stakes_from_ledger(starting_bankroll=None):
                 stakes[uid] = 0.0
             return uid
 
-        for item in batches:
+        for item in replay_batches:
             if item[0] == "single":
                 e = item[1]
                 uid = _touch(e.get("user_id"))
@@ -324,14 +348,12 @@ async def rebuild_investor_stakes_from_ledger(starting_bankroll=None):
                 continue
 
             house_pnl = float(item[1])
-            if house_pnl == 0 or bankroll <= 0:
-                if house_pnl != 0:
-                    bankroll = max(0.0, round(bankroll + house_pnl, 2))
-                continue
-            # Correct share against pre-result reconstructed bankroll.
             snapshot = {
                 uid: stake for uid, stake in stakes.items() if stake > 0
             }
+            if house_pnl == 0 or bankroll <= 0 or not snapshot:
+                continue
+            # Correct share against pre-result reconstructed bankroll.
             for uid, stake in snapshot.items():
                 share = stake / bankroll
                 stakes[uid] = max(0.0, round(stake + house_pnl * share, 2))
@@ -348,8 +370,9 @@ async def rebuild_investor_stakes_from_ledger(starting_bankroll=None):
                 f"Starting bankroll: `{_fmt_money(starting_bankroll)}`"
                 + (" *(inferred from Apirone)*" if inferred else " *(manual)*")
             ),
+            f"Anchor deposit: `{_fmt_money(first_funding_amount)}`",
             f"Replayed pool: `{_fmt_money(bankroll)}` · Apirone: `{_fmt_money(apirone)}`",
-            f"Events: `{len(events)}` · Game PnLs: `{sum(1 for x in batches if x[0] == 'pnl')}`",
+            f"Events replayed: `{len(replay_events)}` / `{len(events)}` · Game PnLs: `{sum(1 for x in replay_batches if x[0] == 'pnl')}`",
             "",
         ]
         now = datetime.utcnow()
@@ -404,7 +427,7 @@ async def rebuild_investor_stakes_from_ledger(starting_bankroll=None):
             lines.append(
                 f"_Pool and Apirone differ by `{_fmt_money(bankroll - apirone)}`. "
                 f"If the wallet had non-game flows, re-run "
-                f"`!rebuildstakes <starting_usd>` with the house size at first deposit._"
+                f"`!rebuildstakes <starting_usd>` with the house size right before the first deposit._"
             )
         print(
             f"[investor] rebuild start={starting_bankroll} "
