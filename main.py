@@ -414,6 +414,21 @@ async def _handle_message(message: discord.Message):
         if content in ("!housebal", "!hb"):
             await reply_message(message, await get_house_balance_text())
             return
+        if _is_admin and content == "!deposit":
+            from investors import ensure_house_deposit_address
+
+            try:
+                _ok, text = await asyncio.wait_for(
+                    ensure_house_deposit_address(), timeout=15.0
+                )
+            except Exception as exc:
+                print(f"[dm] !deposit failed: {exc}")
+                await reply_message(
+                    message, "❌ Could not load house deposit address (timeout or error)."
+                )
+                return
+            await reply_message(message, text)
+            return
 
         if content == "!stats" and _is_admin:
             await reply_message(message, await build_stats_text())

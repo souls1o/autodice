@@ -17,6 +17,10 @@ _investor_lock = asyncio.Lock()
 # address -> {user_id, coin, last_balance, seen_receipt_ids}
 _tracked_investor_addresses = {}
 
+# Dedicated house top-up address (pool only — no investor stake).
+# address -> {coin, last_balance, seen_receipt_ids}
+_tracked_house_deposit_addresses = {}
+
 
 def _uid(discord_id):
     return str(int(discord_id))
@@ -154,11 +158,114 @@ async def adjust_pool_bankroll(delta_usd, *, source="adjust"):
     return await set_pool_bankroll(current + float(delta_usd or 0), source=source)
 
 
+# Ignore tiny LTC price noise; still catch meaningful moves.
+_LTC_MARK_MIN_RATIO_DELTA = 0.001  # 0.1%
+
+
+async def _mark_stakes_to_ltc_price_unlocked():
+    """
+    Scale pool + all investor stakes by LTC USD price change.
+    Ownership % stays the same; USD balances move with Litecoin.
+    Caller must hold _investor_lock.
+    Returns (scaled, old_price, new_price, ratio) or (False, None, None, None).
+    """
+    from bets import get_price_async
+
+    try:
+        price = float(await get_price_async("ltc"))
+    except Exception as exc:
+        print(f"[investor] LTC price mark failed: {exc}")
+        return False, None, None, None
+    if price <= 0:
+        return False, None, None, None
+
+    doc = await investor_meta_collection.find_one({"_id": HOUSE_META_ID}) or {}
+    try:
+        marked = float(doc["ltc_mark_price"]) if doc.get("ltc_mark_price") is not None else None
+    except (TypeError, ValueError):
+        marked = None
+
+    if marked is None or marked <= 0:
+        await investor_meta_collection.update_one(
+            {"_id": HOUSE_META_ID},
+            {
+                "$set": {
+                    "ltc_mark_price": price,
+                    "updated_at": datetime.utcnow(),
+                }
+            },
+            upsert=True,
+        )
+        print(f"[investor] LTC mark price seeded @ ${price:.4f}")
+        return False, None, price, None
+
+    ratio = price / marked
+    if abs(ratio - 1.0) < _LTC_MARK_MIN_RATIO_DELTA:
+        return False, marked, price, ratio
+
+    bankroll = await get_pool_bankroll(init_from_apirone=True)
+    new_bankroll = await set_pool_bankroll(bankroll * ratio, source="ltc_price")
+    await investor_meta_collection.update_one(
+        {"_id": HOUSE_META_ID},
+        {
+            "$set": {
+                "ltc_mark_price": price,
+                "updated_at": datetime.utcnow(),
+            }
+        },
+        upsert=True,
+    )
+
+    now = datetime.utcnow()
+    cursor = investors_collection.find({"stake_usd": {"$gt": 0}})
+    async for inv in cursor:
+        uid = int(inv.get("discord_id") or inv["_id"])
+        before = round(float(inv.get("stake_usd", 0) or 0), 2)
+        after = max(0.0, round(before * ratio, 2))
+        if after == before:
+            continue
+        await investors_collection.update_one(
+            {"_id": _uid(uid)},
+            {"$set": {"stake_usd": after, "updated_at": now}},
+        )
+        await investor_ledger_collection.insert_one({
+            "user_id": uid,
+            "type": "ltc_price",
+            "amount": round(after - before, 2),
+            "stake_before": before,
+            "stake_after": after,
+            "price_before": marked,
+            "price_after": price,
+            "ratio": round(ratio, 8),
+            "bankroll_after": new_bankroll,
+            "created_at": now,
+        })
+        print(
+            f"[investor] LTC mark user={uid} "
+            f"${before:.2f}->${after:.2f} "
+            f"ltc ${marked:.4f}->${price:.4f} ({ratio:.4%})"
+        )
+
+    print(
+        f"[investor] LTC mark pool ${bankroll:.2f}->${new_bankroll:.2f} "
+        f"ltc ${marked:.4f}->${price:.4f}"
+    )
+    return True, marked, price, ratio
+
+
+async def mark_investor_stakes_to_ltc_price():
+    """Public wrapper: mark stakes/pool to live LTC USD under the global lock."""
+    async with _investor_lock:
+        return await _mark_stakes_to_ltc_price_unlocked()
+
+
 async def sync_pool_bankroll_from_apirone():
     """Reset accounting bankroll to live Apirone house balance. Returns (ok, message)."""
     from services import get_house_balance_usd
 
     async with _investor_lock:
+        # Price-mark first so stake/pool ratio stays coherent, then snap pool to wallet.
+        await _mark_stakes_to_ltc_price_unlocked()
         bankroll = round(float(await get_house_balance_usd(fresh=True) or 0), 2)
         await set_pool_bankroll(bankroll, source="apirone_sync")
         return True, (
@@ -320,7 +427,7 @@ async def rebuild_investor_stakes_from_ledger(starting_bankroll=None):
 
     async with _investor_lock:
         events = await investor_ledger_collection.find(
-            {"type": {"$in": ["deposit", "withdraw", "pnl"]}}
+            {"type": {"$in": ["deposit", "withdraw", "pnl", "house_deposit"]}}
         ).sort([("created_at", 1), ("_id", 1)]).to_list(None)
 
         if not events:
@@ -381,8 +488,12 @@ async def rebuild_investor_stakes_from_ledger(starting_bankroll=None):
         for item in replay_batches:
             if item[0] == "single":
                 e = item[1]
-                uid = _touch(e.get("user_id"))
                 amt = round(float(e.get("amount") or 0), 2)
+                if e.get("type") == "house_deposit":
+                    # House top-up: pool only, no investor stake.
+                    bankroll = round(bankroll + amt, 2)
+                    continue
+                uid = _touch(e.get("user_id"))
                 if e.get("type") == "deposit":
                     stakes[uid] = round(stakes[uid] + amt, 2)
                     bankroll = round(bankroll + amt, 2)
@@ -481,6 +592,24 @@ async def rebuild_investor_stakes_from_ledger(starting_bankroll=None):
             })
 
         await set_pool_bankroll(bankroll, source="rebuild")
+        # Seed LTC mark at current price so rebuild USD isn't immediately re-scaled.
+        try:
+            from bets import get_price_async
+
+            price = float(await get_price_async("ltc"))
+            if price > 0:
+                await investor_meta_collection.update_one(
+                    {"_id": HOUSE_META_ID},
+                    {
+                        "$set": {
+                            "ltc_mark_price": price,
+                            "updated_at": datetime.utcnow(),
+                        }
+                    },
+                    upsert=True,
+                )
+        except Exception as exc:
+            print(f"[investor] rebuild LTC mark seed failed: {exc}")
         if abs(bankroll - apirone) >= 1.0:
             lines.append("")
             lines.append(
@@ -498,6 +627,7 @@ async def rebuild_investor_stakes_from_ledger(starting_bankroll=None):
 async def build_investors_list_text():
     from services import get_house_balance_usd
 
+    await mark_investor_stakes_to_ltc_price()
     investors = await list_active_investors()
     apirone_usd = await get_house_balance_usd(fresh=True)
     bankroll = await get_pool_bankroll(init_from_apirone=True)
@@ -575,6 +705,8 @@ async def ensure_investor_deposit_address(discord_id):
             },
         )
     track_investor_deposit_address(uid, address, "ltc")
+    await mark_investor_stakes_to_ltc_price()
+    doc = await get_investor(uid) or doc
     stake = round(float(doc.get("stake_usd", 0) or 0), 2)
     return True, "\n".join([
         "**📈 Investor deposit**",
@@ -592,6 +724,7 @@ async def credit_investor_deposit(user_id, usd, *, coin_amount=None, coin="ltc",
         return 0.0
     uid = int(user_id)
     async with _investor_lock:
+        await _mark_stakes_to_ltc_price_unlocked()
         doc = await get_investor(uid)
         if not doc or not doc.get("active"):
             print(f"[investor] deposit ignored — {uid} not active")
@@ -631,8 +764,120 @@ async def credit_investor_deposit(user_id, usd, *, coin_amount=None, coin="ltc",
         return stake
 
 
+def track_house_deposit_address(address, coin="ltc"):
+    if not address:
+        return
+    key = str(address).strip()
+    existing = _tracked_house_deposit_addresses.get(key)
+    if existing:
+        return
+    _tracked_house_deposit_addresses[key] = {
+        "coin": (coin or "ltc").lower(),
+        "last_balance": None,
+        "seen_receipt_ids": None,
+    }
+
+
+async def ensure_house_deposit_address():
+    """
+    Create/reuse the dedicated house LTC deposit address.
+    Never credits investor stakes. Pool rises only if Apirone exceeds pool.
+    Returns (ok, message).
+    """
+    from services import create_apirone_address, get_house_balance_usd
+
+    doc = await investor_meta_collection.find_one({"_id": HOUSE_META_ID}) or {}
+    address = (doc.get("deposit_address") or "").strip() or None
+    if not address:
+        address = await create_apirone_address("ltc")
+        if not address:
+            return False, "❌ Failed to generate house LTC deposit address. Try again later."
+        await investor_meta_collection.update_one(
+            {"_id": HOUSE_META_ID},
+            {
+                "$set": {
+                    "deposit_address": address,
+                    "updated_at": datetime.utcnow(),
+                }
+            },
+            upsert=True,
+        )
+    track_house_deposit_address(address, "ltc")
+    bankroll = await get_pool_bankroll(init_from_apirone=True)
+    apirone = round(float(await get_house_balance_usd(fresh=True) or 0), 2)
+    return True, "\n".join([
+        "**🏦 House deposit**",
+        f"Send **LTC** to: `{address}`",
+        f"**Investor pool:** `{_fmt_money(bankroll)}`",
+        f"**Apirone / !housebal:** `{_fmt_money(apirone)}`",
+        "No investor stake change.",
+        "Pool increases only if Apirone goes above the pool after the deposit.",
+    ])
+
+
+async def credit_house_deposit(usd, *, coin_amount=None, coin="ltc", address=None):
+    """
+    House top-up: never touches investor stakes.
+
+    Raises investor pool only when live Apirone exceeds the current pool
+    (pool catches up to Apirone). If Apirone stays at/below the pool, the
+    deposit still hits !housebal but the accounting pool is unchanged.
+
+    Returns dict: received_usd, pool_delta, bankroll, apirone.
+    """
+    from services import get_house_balance_usd, invalidate_account_balance_cache
+
+    usd = round(float(usd or 0), 2)
+    if usd <= 0:
+        return {
+            "received_usd": 0.0,
+            "pool_delta": 0.0,
+            "bankroll": 0.0,
+            "apirone": 0.0,
+        }
+
+    async with _investor_lock:
+        await _mark_stakes_to_ltc_price_unlocked()
+        pool_before = await get_pool_bankroll(init_from_apirone=True)
+        invalidate_account_balance_cache()
+        apirone = round(float(await get_house_balance_usd(fresh=True) or 0), 2)
+
+        # Only lift the pool when the live wallet is above accounting bankroll.
+        if apirone > pool_before:
+            pool_delta = round(apirone - pool_before, 2)
+            bankroll = await set_pool_bankroll(apirone, source="house_deposit")
+        else:
+            pool_delta = 0.0
+            bankroll = pool_before
+
+        await investor_ledger_collection.insert_one({
+            "user_id": None,
+            "type": "house_deposit",
+            "amount": pool_delta,  # pool impact only (rebuild-safe)
+            "received_usd": usd,
+            "pool_before": pool_before,
+            "bankroll_after": bankroll,
+            "apirone_usd": apirone,
+            "coin": coin,
+            "coin_amount": coin_amount,
+            "address": address,
+            "created_at": datetime.utcnow(),
+        })
+        print(
+            f"[house] deposit received=${usd:.2f} apirone=${apirone:.2f} "
+            f"pool {pool_before:.2f}->{bankroll:.2f} "
+            f"(delta=${pool_delta:.2f}) addr={address}"
+        )
+        return {
+            "received_usd": usd,
+            "pool_delta": pool_delta,
+            "bankroll": bankroll,
+            "apirone": apirone,
+        }
+
+
 async def hydrate_investor_deposit_trackers():
-    """Load active investor deposit addresses into the in-memory poller map."""
+    """Load active investor + house deposit addresses into the in-memory poller map."""
     # Seed accounting bankroll once if missing (before any settle can race Apirone).
     try:
         await get_pool_bankroll(init_from_apirone=True)
@@ -648,6 +893,13 @@ async def hydrate_investor_deposit_trackers():
             continue
         uid = int(doc.get("discord_id") or doc["_id"])
         track_investor_deposit_address(uid, addr, "ltc")
+    try:
+        meta = await investor_meta_collection.find_one({"_id": HOUSE_META_ID}) or {}
+        house_addr = (meta.get("deposit_address") or "").strip()
+        if house_addr:
+            track_house_deposit_address(house_addr, "ltc")
+    except Exception as exc:
+        print(f"[house] deposit address hydrate failed: {exc}")
 
 
 def house_pnl_from_match(self_won, his_bet_usd, my_bet_usd, rakeback):
@@ -678,6 +930,7 @@ async def apply_investor_pnl(self_won, form):
         return
 
     async with _investor_lock:
+        await _mark_stakes_to_ltc_price_unlocked()
         house_usd = await get_pool_bankroll(init_from_apirone=True)
         if house_usd <= 0:
             print(f"[investor] skip PnL — bankroll={house_usd}")
@@ -755,6 +1008,7 @@ async def investor_withdraw(discord_id, usd_amount, ltc_address):
     uid = None
 
     async with _investor_lock:
+        await _mark_stakes_to_ltc_price_unlocked()
         doc = await get_investor(discord_id)
         if not doc or not doc.get("active"):
             return False, "❌ You are not an active investor."

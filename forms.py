@@ -144,6 +144,7 @@ def build_dm_help_text(user_id, *, is_mm=False, is_investor=False, force_admin=F
             "`!setinvestorstake <user> <usd>` — set absolute stake (fix PnL)",
             "`!rebuildstakes [start_usd]` — replay ledger; fix stakes without guessing",
             "`!syncbankroll` — reset pool bankroll to live Apirone",
+            "`!deposit` — house LTC address (`!housebal`; pool only if Apirone > pool)",
             "`!ban <user_id>` — ban a user from tickets / !setplayer",
             "`!unban <user_id>` — remove a ban",
             "`!add-wager <amount> [user]` — add wagered (updates level/perks/rakeback)",

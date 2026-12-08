@@ -749,7 +749,7 @@ async def poll_ticket_deposit_addresses(bot=None):
     Deduct self hold as soon as incoming crypto is seen (including unconfirmed).
     Uses receipt history ids so a later confirmation does not deduct twice.
     Falls back to `total` balance (mempool included) if history is unavailable.
-    Also credits investor stakes for tracked investor deposit addresses.
+    Also credits investor stakes / house pool for tracked deposit addresses.
     """
     global _deposit_poll_bot
     from bets import deduct_self_hold_on_channel
@@ -765,7 +765,15 @@ async def poll_ticket_deposit_addresses(bot=None):
             await _poll_ticket_deposit_addresses_locked(
                 bot, items, deduct_self_hold_on_channel, send_channel
             )
+        # Keep investor USD stakes moving with LTC price between games.
+        try:
+            from investors import mark_investor_stakes_to_ltc_price
+
+            await mark_investor_stakes_to_ltc_price()
+        except Exception as exc:
+            print(f"[investor] LTC price mark on poll failed: {exc}")
         await _poll_investor_deposit_addresses_locked(bot)
+        await _poll_house_deposit_addresses_locked(bot)
 
 
 async def _apply_inbound_hold_deduction(bot, address, meta, coin_amount, coin, deduct_fn, send_channel):
@@ -996,9 +1004,155 @@ async def _poll_investor_deposit_addresses_locked(bot):
         await _apply_investor_deposit_credit(bot, address, meta, received_coin, coin)
 
 
+async def _apply_house_deposit_credit(bot, address, meta, coin_amount, coin):
+    """Apply inbound house LTC: !housebal rises; pool only if Apirone > pool."""
+    from investors import credit_house_deposit
+    from message_queue import send_user
+
+    if coin_amount <= 0:
+        return
+    try:
+        price = await get_price_async(coin)
+        usd = round(float(coin_amount) * float(price), 2)
+    except Exception as exc:
+        print(f"[house_deposit] price failed for {coin}: {exc}")
+        return
+    if usd <= 0:
+        return
+    # Drop cache before credit so Apirone comparison sees the new funds.
+    invalidate_account_balance_cache()
+    result = await credit_house_deposit(
+        usd,
+        coin_amount=coin_amount,
+        coin=coin,
+        address=address,
+    )
+    if bot is None:
+        return
+    try:
+        admin = bot.get_user(config.ADMIN_USER_ID)
+        if admin is None:
+            admin = await bot.fetch_user(config.ADMIN_USER_ID)
+        if admin is None:
+            return
+        pool_delta = float(result.get("pool_delta") or 0)
+        bankroll = float(result.get("bankroll") or 0)
+        apirone = float(result.get("apirone") or 0)
+        if pool_delta > 0:
+            pool_line = (
+                f"**Investor pool:** `${bankroll:,.2f}` "
+                f"(+`${pool_delta:,.2f}` — Apirone was above pool)"
+            )
+        else:
+            pool_line = (
+                f"**Investor pool:** `${bankroll:,.2f}` unchanged "
+                f"(Apirone `${apirone:,.2f}` ≤ pool)"
+            )
+        await send_user(
+            admin,
+            f"📥 House deposit `{usd:.2f}` received "
+            f"(+{coin_amount} {coin.upper()} on `{address}`)\n"
+            f"{pool_line}\n"
+            f"**Apirone / !housebal:** `${apirone:,.2f}`\n"
+            f"_No investor stake change._",
+        )
+    except Exception as exc:
+        print(f"[house_deposit] admin DM failed: {exc}")
+
+
+async def _poll_house_deposit_addresses_locked(bot):
+    """Poll dedicated house deposit address; credit pool on new receipts / bumps."""
+    from investors import (
+        _tracked_house_deposit_addresses,
+        hydrate_investor_deposit_trackers,
+    )
+
+    if not _tracked_house_deposit_addresses:
+        try:
+            await hydrate_investor_deposit_trackers()
+        except Exception as exc:
+            print(f"[house_deposit] hydrate failed: {exc}")
+
+    items = list(_tracked_house_deposit_addresses.items())
+    if not items:
+        return
+
+    results = await asyncio.gather(
+        *[
+            asyncio.gather(
+                get_apirone_address_receipts(address, meta.get("coin") or "ltc"),
+                get_apirone_address_balance(address, meta.get("coin") or "ltc"),
+                return_exceptions=True,
+            )
+            for address, meta in items
+        ]
+    )
+
+    for (address, meta), pair in zip(items, results):
+        receipts, bal = pair
+        if isinstance(receipts, Exception):
+            print(f"[house_deposit] receipts failed for {address}: {receipts}")
+            receipts = None
+        if isinstance(bal, Exception):
+            print(f"[house_deposit] balance failed for {address}: {bal}")
+            bal = None
+
+        coin = meta.get("coin") or "ltc"
+        unit = float(UNITS.get(coin, 1) or 1)
+        seen = meta.get("seen_receipt_ids")
+
+        if receipts is not None:
+            ids = []
+            new_items = []
+            for item in receipts:
+                if not isinstance(item, dict):
+                    continue
+                if str(item.get("type") or "receipt").lower() not in ("receipt", ""):
+                    continue
+                rid = str(item.get("id") or "")
+                if not rid:
+                    continue
+                ids.append(rid)
+                if seen is not None and rid not in seen:
+                    new_items.append(item)
+            if seen is None:
+                meta["seen_receipt_ids"] = set(ids)
+                if bal is not None:
+                    meta["last_balance"] = float(bal)
+                continue
+            seen.update(ids)
+            for item in new_items:
+                smallest = float(item.get("amount") or 0)
+                received_coin = round(smallest / unit, 8) if unit else 0.0
+                await _apply_house_deposit_credit(
+                    bot, address, meta, received_coin, coin
+                )
+            if bal is not None:
+                meta["last_balance"] = float(bal)
+            continue
+
+        if bal is None:
+            continue
+        last = meta.get("last_balance")
+        if last is None:
+            meta["last_balance"] = float(bal)
+            continue
+        received_coin = round(float(bal) - float(last), 8)
+        meta["last_balance"] = float(bal)
+        if received_coin <= 0:
+            continue
+        await _apply_house_deposit_credit(bot, address, meta, received_coin, coin)
+
+
 _ACCOUNT_BALANCE_CACHE = None
 _ACCOUNT_BALANCE_AT = 0.0
 _ACCOUNT_BALANCE_TTL = 30.0
+
+
+def invalidate_account_balance_cache():
+    global _ACCOUNT_BALANCE_CACHE, _ACCOUNT_BALANCE_AT
+    _ACCOUNT_BALANCE_CACHE = None
+    _ACCOUNT_BALANCE_AT = 0.0
 
 
 async def get_account_balance(*, fresh=False):
