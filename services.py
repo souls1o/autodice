@@ -1072,8 +1072,8 @@ async def _usd_from_balance_data(data):
     return round(total_usd, 2)
 
 
-async def get_house_balance_usd():
-    data = await get_account_balance()
+async def get_house_balance_usd(*, fresh=False):
+    data = await get_account_balance(fresh=fresh)
     if not data:
         return 0.0
     return await _usd_from_balance_data(data)

@@ -933,6 +933,7 @@ async def start_game(channel, form, bot_user, bot=None):
     form.pop("winnings_recorded", None)
     form.pop("settled_bets", None)
     form.pop("settle_ledger", None)
+    form.pop("match_house_bankroll_usd", None)
     form.pop("hold_stake_deducted", None)
     # Keep match_fair_edge from funding for this match; otherwise allow a fresh edge.
     if form.get("pending_wager_usd") is None and form.get("pending_hold_deduct") is None:
@@ -959,6 +960,11 @@ async def start_game(channel, form, bot_user, bot=None):
 
     from bets import apply_player_hold_stake
     apply_player_hold_stake(form)
+
+    # Investor shares use the locked pool bankroll at settle time (not a per-game
+    # freeze) so concurrent tickets serialize correctly.
+    form.pop("match_house_bankroll_usd", None)
+
     save_session_from_form(channel.id, form)
 
     await record_user_wager_on_game_start(form)

@@ -607,6 +607,82 @@ async def _handle_message(message: discord.Message):
             await reply_message(message, text)
             return
         if _is_admin and (
+            content == "!setinvestorstake" or content.startswith("!setinvestorstake ")
+        ):
+            from investors import set_investor_stake
+            from users import parse_discord_user_id
+
+            parts = message.content.strip().split()
+            if len(parts) < 3:
+                await reply_message(
+                    message,
+                    "Usage: `!setinvestorstake <user_id|@mention> <usd>`\n"
+                    "Sets absolute stake (fix bad PnL). Pool bankroll unchanged.",
+                )
+                return
+            try:
+                target_id = parse_discord_user_id(parts[1], mentions=message.mentions)
+                stake_usd = float(parts[2])
+            except (TypeError, ValueError):
+                await reply_message(message, "❌ Invalid user id / mention or amount.")
+                return
+            try:
+                _ok, text = await asyncio.wait_for(
+                    set_investor_stake(target_id, stake_usd), timeout=8.0
+                )
+            except Exception as exc:
+                print(f"[dm] !setinvestorstake failed: {exc}")
+                await reply_message(
+                    message, "❌ Could not set investor stake (timeout or error)."
+                )
+                return
+            await reply_message(message, text)
+            return
+        if _is_admin and content == "!syncbankroll":
+            from investors import sync_pool_bankroll_from_apirone
+
+            try:
+                _ok, text = await asyncio.wait_for(
+                    sync_pool_bankroll_from_apirone(), timeout=15.0
+                )
+            except Exception as exc:
+                print(f"[dm] !syncbankroll failed: {exc}")
+                await reply_message(
+                    message, "❌ Could not sync pool bankroll (timeout or error)."
+                )
+                return
+            await reply_message(message, text)
+            return
+        if _is_admin and (
+            content == "!rebuildstakes" or content.startswith("!rebuildstakes ")
+        ):
+            from investors import rebuild_investor_stakes_from_ledger
+
+            parts = message.content.strip().split()
+            starting = None
+            if len(parts) >= 2:
+                try:
+                    starting = float(parts[1])
+                except ValueError:
+                    await reply_message(
+                        message,
+                        "Usage: `!rebuildstakes` or `!rebuildstakes <starting_bankroll_usd>`\n"
+                        "Replays deposits + game PnL with correct share math.",
+                    )
+                    return
+            try:
+                _ok, text = await asyncio.wait_for(
+                    rebuild_investor_stakes_from_ledger(starting), timeout=30.0
+                )
+            except Exception as exc:
+                print(f"[dm] !rebuildstakes failed: {exc}")
+                await reply_message(
+                    message, "❌ Could not rebuild stakes (timeout or error)."
+                )
+                return
+            await reply_message(message, text)
+            return
+        if _is_admin and (
             content == "!ban" or content.startswith("!ban ")
         ):
             from users import ban_user, parse_discord_user_id

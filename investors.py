@@ -1,11 +1,18 @@
 """House investor stakes: whitelist, LTC deposits, proportional game P/L, withdraw."""
 
+import asyncio
 from datetime import datetime
 
 from services import db
 
 investors_collection = db.investors
 investor_ledger_collection = db.investor_ledger
+investor_meta_collection = db.investor_meta
+
+HOUSE_META_ID = "house"
+
+# Serializes deposits / withdraws / game PnL so concurrent tickets can't race shares.
+_investor_lock = asyncio.Lock()
 
 # address -> {user_id, coin, last_balance, seen_receipt_ids}
 _tracked_investor_addresses = {}
@@ -91,19 +98,338 @@ async def remove_investor(discord_id):
     )
 
 
+async def get_pool_bankroll(*, init_from_apirone=True):
+    """
+    Accounting house bankroll for investor ownership %.
+    Moves with deposits, withdraws, and game PnL under _investor_lock.
+    """
+    doc = await investor_meta_collection.find_one({"_id": HOUSE_META_ID})
+    if doc and doc.get("bankroll_usd") is not None:
+        try:
+            val = round(float(doc["bankroll_usd"]), 2)
+            if val > 0:
+                return val
+        except (TypeError, ValueError):
+            pass
+    if not init_from_apirone:
+        return 0.0
+    from services import get_house_balance_usd
+
+    bankroll = await get_house_balance_usd(fresh=True)
+    bankroll = round(float(bankroll or 0), 2)
+    await investor_meta_collection.update_one(
+        {"_id": HOUSE_META_ID},
+        {
+            "$set": {
+                "bankroll_usd": bankroll,
+                "updated_at": datetime.utcnow(),
+                "source": "apirone_init",
+            }
+        },
+        upsert=True,
+    )
+    print(f"[investor] pool bankroll initialized from Apirone ${bankroll:.2f}")
+    return bankroll
+
+
+async def set_pool_bankroll(bankroll_usd, *, source="manual"):
+    bankroll = max(0.0, round(float(bankroll_usd or 0), 2))
+    await investor_meta_collection.update_one(
+        {"_id": HOUSE_META_ID},
+        {
+            "$set": {
+                "bankroll_usd": bankroll,
+                "updated_at": datetime.utcnow(),
+                "source": source,
+            }
+        },
+        upsert=True,
+    )
+    return bankroll
+
+
+async def adjust_pool_bankroll(delta_usd, *, source="adjust"):
+    """Add delta to pool bankroll (can go no lower than 0). Returns new bankroll."""
+    current = await get_pool_bankroll(init_from_apirone=True)
+    return await set_pool_bankroll(current + float(delta_usd or 0), source=source)
+
+
+async def sync_pool_bankroll_from_apirone():
+    """Reset accounting bankroll to live Apirone house balance. Returns (ok, message)."""
+    from services import get_house_balance_usd
+
+    async with _investor_lock:
+        bankroll = round(float(await get_house_balance_usd(fresh=True) or 0), 2)
+        await set_pool_bankroll(bankroll, source="apirone_sync")
+        return True, (
+            f"✅ Investor pool bankroll synced to Apirone: `{_fmt_money(bankroll)}`"
+        )
+
+
+async def set_investor_stake(discord_id, stake_usd):
+    """Admin: set absolute investor stake (fix bad PnL). Returns (ok, message)."""
+    try:
+        uid = int(discord_id)
+        stake = round(float(stake_usd), 2)
+    except (TypeError, ValueError):
+        return False, "❌ Invalid user id or stake amount."
+    if stake < 0:
+        return False, "❌ Stake cannot be negative."
+
+    async with _investor_lock:
+        doc = await get_investor(uid)
+        if not doc:
+            return False, f"❌ <@{uid}> is not an investor. Use `!addinvestor` first."
+        before = round(float(doc.get("stake_usd", 0) or 0), 2)
+        await investors_collection.update_one(
+            {"_id": _uid(uid)},
+            {
+                "$set": {
+                    "stake_usd": stake,
+                    "updated_at": datetime.utcnow(),
+                    "active": True if doc.get("active", True) else False,
+                }
+            },
+        )
+        await investor_ledger_collection.insert_one({
+            "user_id": uid,
+            "type": "admin_set_stake",
+            "amount": round(stake - before, 2),
+            "stake_before": before,
+            "stake_after": stake,
+            "created_at": datetime.utcnow(),
+        })
+        bankroll = await get_pool_bankroll(init_from_apirone=True)
+        pct = (stake / bankroll * 100.0) if bankroll > 0 else 0.0
+        return True, (
+            f"✅ Set <@{uid}> stake `{_fmt_money(before)}` → `{_fmt_money(stake)}` "
+            f"({pct:.1f}% of pool `{_fmt_money(bankroll)}`)"
+        )
+
+
+def _ledger_pnl_batches(events):
+    """Collapse per-investor pnl rows into one settlement (same game)."""
+    batches = []
+    i = 0
+    n = len(events)
+    while i < n:
+        e = events[i]
+        if e.get("type") != "pnl":
+            batches.append(("single", e))
+            i += 1
+            continue
+        try:
+            house_pnl = round(float(e.get("house_pnl") or 0), 2)
+        except (TypeError, ValueError):
+            house_pnl = 0.0
+        channel_id = e.get("channel_id")
+        t0 = e.get("created_at") or datetime.utcnow()
+        j = i + 1
+        while j < n:
+            nxt = events[j]
+            if nxt.get("type") != "pnl":
+                break
+            try:
+                nxt_pnl = round(float(nxt.get("house_pnl") or 0), 2)
+            except (TypeError, ValueError):
+                break
+            if nxt_pnl != house_pnl:
+                break
+            if channel_id is not None and nxt.get("channel_id") != channel_id:
+                break
+            t1 = nxt.get("created_at") or t0
+            try:
+                if abs((t1 - t0).total_seconds()) > 120:
+                    break
+            except Exception:
+                break
+            j += 1
+        batches.append(("pnl", house_pnl, events[i:j]))
+        i = j
+    return batches
+
+
+async def rebuild_investor_stakes_from_ledger(starting_bankroll=None):
+    """
+    Rebuild every investor stake by replaying deposits / withdraws / game PnL
+    with correct share math (ignores historically wrong stake deltas).
+
+    If starting_bankroll is omitted, infer it so the replayed pool ends at
+    the live Apirone house balance (assumes Apirone moved only via these flows).
+    """
+    from services import get_house_balance_usd
+
+    async with _investor_lock:
+        events = await investor_ledger_collection.find(
+            {"type": {"$in": ["deposit", "withdraw", "pnl"]}}
+        ).sort("created_at", 1).to_list(None)
+
+        if not events:
+            return False, "❌ No investor ledger events to replay."
+
+        batches = _ledger_pnl_batches(events)
+        deposit_sum = 0.0
+        withdraw_sum = 0.0  # ledger amounts are negative
+        unique_pnl_sum = 0.0
+        for item in batches:
+            if item[0] == "single":
+                e = item[1]
+                amt = float(e.get("amount") or 0)
+                if e.get("type") == "deposit":
+                    deposit_sum += amt
+                elif e.get("type") == "withdraw":
+                    withdraw_sum += amt
+            else:
+                unique_pnl_sum += float(item[1])
+
+        apirone = round(float(await get_house_balance_usd(fresh=True) or 0), 2)
+        inferred = False
+        if starting_bankroll is None:
+            # apirone ≈ B0 + deposits + withdraws(neg) + Σhouse_pnl
+            starting_bankroll = round(
+                apirone - deposit_sum - withdraw_sum - unique_pnl_sum, 2
+            )
+            inferred = True
+        else:
+            starting_bankroll = round(float(starting_bankroll), 2)
+
+        if starting_bankroll < 0:
+            return False, (
+                f"❌ Inferred starting bankroll is negative (`{_fmt_money(starting_bankroll)}`). "
+                f"Apirone `{_fmt_money(apirone)}` likely includes non-game flows — "
+                f"pass an explicit start: `!rebuildstakes <usd>`."
+            )
+
+        bankroll = float(starting_bankroll)
+        stakes = {}
+
+        def _touch(uid):
+            uid = int(uid)
+            if uid not in stakes:
+                stakes[uid] = 0.0
+            return uid
+
+        for item in batches:
+            if item[0] == "single":
+                e = item[1]
+                uid = _touch(e.get("user_id"))
+                amt = round(float(e.get("amount") or 0), 2)
+                if e.get("type") == "deposit":
+                    stakes[uid] = round(stakes[uid] + amt, 2)
+                    bankroll = round(bankroll + amt, 2)
+                elif e.get("type") == "withdraw":
+                    # amount is negative
+                    stakes[uid] = max(0.0, round(stakes[uid] + amt, 2))
+                    bankroll = max(0.0, round(bankroll + amt, 2))
+                continue
+
+            house_pnl = float(item[1])
+            if house_pnl == 0 or bankroll <= 0:
+                if house_pnl != 0:
+                    bankroll = max(0.0, round(bankroll + house_pnl, 2))
+                continue
+            # Correct share against pre-result reconstructed bankroll.
+            snapshot = {
+                uid: stake for uid, stake in stakes.items() if stake > 0
+            }
+            for uid, stake in snapshot.items():
+                share = stake / bankroll
+                stakes[uid] = max(0.0, round(stake + house_pnl * share, 2))
+            bankroll = max(0.0, round(bankroll + house_pnl, 2))
+
+        # Apply rebuilt stakes (create inactive-safe updates for known investors).
+        existing = {
+            int(d.get("discord_id") or d["_id"]): d
+            for d in await investors_collection.find({}).to_list(None)
+        }
+        lines = [
+            "**🔁 Rebuilt investor stakes from ledger**",
+            (
+                f"Starting bankroll: `{_fmt_money(starting_bankroll)}`"
+                + (" *(inferred from Apirone)*" if inferred else " *(manual)*")
+            ),
+            f"Replayed pool: `{_fmt_money(bankroll)}` · Apirone: `{_fmt_money(apirone)}`",
+            f"Events: `{len(events)}` · Game PnLs: `{sum(1 for x in batches if x[0] == 'pnl')}`",
+            "",
+        ]
+        now = datetime.utcnow()
+        all_uids = set(stakes) | set(existing)
+        if not all_uids:
+            return False, "❌ No investors found to update."
+
+        for uid in sorted(all_uids):
+            new_stake = round(float(stakes.get(uid, 0.0)), 2)
+            doc = existing.get(uid)
+            before = round(float((doc or {}).get("stake_usd", 0) or 0), 2)
+            if doc:
+                await investors_collection.update_one(
+                    {"_id": _uid(uid)},
+                    {"$set": {"stake_usd": new_stake, "updated_at": now}},
+                )
+            elif new_stake > 0:
+                await investors_collection.update_one(
+                    {"_id": _uid(uid)},
+                    {
+                        "$set": {
+                            "discord_id": uid,
+                            "stake_usd": new_stake,
+                            "active": True,
+                            "updated_at": now,
+                            "created_at": now,
+                        }
+                    },
+                    upsert=True,
+                )
+            pct = (new_stake / bankroll * 100.0) if bankroll > 0 else 0.0
+            delta = round(new_stake - before, 2)
+            lines.append(
+                f"• <@{uid}> `{_fmt_money(before)}` → `{_fmt_money(new_stake)}` "
+                f"({delta:+.2f}, {pct:.1f}%)"
+            )
+            await investor_ledger_collection.insert_one({
+                "user_id": uid,
+                "type": "rebuild",
+                "amount": delta,
+                "stake_before": before,
+                "stake_after": new_stake,
+                "starting_bankroll": starting_bankroll,
+                "bankroll_after": bankroll,
+                "inferred_start": inferred,
+                "created_at": now,
+            })
+
+        await set_pool_bankroll(bankroll, source="rebuild")
+        if abs(bankroll - apirone) >= 1.0:
+            lines.append("")
+            lines.append(
+                f"_Pool and Apirone differ by `{_fmt_money(bankroll - apirone)}`. "
+                f"If the wallet had non-game flows, re-run "
+                f"`!rebuildstakes <starting_usd>` with the house size at first deposit._"
+            )
+        print(
+            f"[investor] rebuild start={starting_bankroll} "
+            f"pool={bankroll} apirone={apirone} investors={len(stakes)}"
+        )
+        return True, "\n".join(lines)
+
+
 async def build_investors_list_text():
     from services import get_house_balance_usd
 
     investors = await list_active_investors()
-    house_usd = await get_house_balance_usd()
+    apirone_usd = await get_house_balance_usd(fresh=True)
+    bankroll = await get_pool_bankroll(init_from_apirone=True)
     if not investors:
         return (
             f"**🏦 Investors**\n"
-            f"House: `{_fmt_money(house_usd)}`\n"
+            f"Pool bankroll: `{_fmt_money(bankroll)}`\n"
+            f"Apirone: `{_fmt_money(apirone_usd)}`\n"
             f"_No active investors._"
         )
     lines = [
-        f"**🏦 Investors** — House `{_fmt_money(house_usd)}`",
+        f"**🏦 Investors**",
+        f"Pool bankroll: `{_fmt_money(bankroll)}` *(ownership denominator)*",
+        f"Apirone: `{_fmt_money(apirone_usd)}`",
         "",
     ]
     total_stake = 0.0
@@ -116,7 +442,7 @@ async def build_investors_list_text():
         uid = int(doc.get("discord_id") or doc["_id"])
         stake = round(float(doc.get("stake_usd", 0) or 0), 2)
         total_stake += stake
-        pct = (stake / house_usd * 100.0) if house_usd > 0 else 0.0
+        pct = (stake / bankroll * 100.0) if bankroll > 0 else 0.0
         lines.append(
             f"• <@{uid}> — `{_fmt_money(stake)}` ({pct:.1f}%)"
         )
@@ -183,41 +509,53 @@ async def credit_investor_deposit(user_id, usd, *, coin_amount=None, coin="ltc",
     if usd <= 0:
         return 0.0
     uid = int(user_id)
-    doc = await get_investor(uid)
-    if not doc or not doc.get("active"):
-        print(f"[investor] deposit ignored — {uid} not active")
-        return 0.0
-    result = await investors_collection.find_one_and_update(
-        {"_id": _uid(uid), "active": True},
-        {
-            "$inc": {"stake_usd": usd},
-            "$set": {"updated_at": datetime.utcnow()},
-        },
-        return_document=True,
-    )
-    if not result:
-        return 0.0
-    stake = round(float(result.get("stake_usd", 0) or 0), 2)
-    await investors_collection.update_one(
-        {"_id": _uid(uid)},
-        {"$set": {"stake_usd": stake}},
-    )
-    await investor_ledger_collection.insert_one({
-        "user_id": uid,
-        "type": "deposit",
-        "amount": usd,
-        "stake_after": stake,
-        "coin": coin,
-        "coin_amount": coin_amount,
-        "address": address,
-        "created_at": datetime.utcnow(),
-    })
-    print(f"[investor] deposit user={uid} +${usd} → stake=${stake}")
-    return stake
+    async with _investor_lock:
+        doc = await get_investor(uid)
+        if not doc or not doc.get("active"):
+            print(f"[investor] deposit ignored — {uid} not active")
+            return 0.0
+        result = await investors_collection.find_one_and_update(
+            {"_id": _uid(uid), "active": True},
+            {
+                "$inc": {"stake_usd": usd},
+                "$set": {"updated_at": datetime.utcnow()},
+            },
+            return_document=True,
+        )
+        if not result:
+            return 0.0
+        stake = round(float(result.get("stake_usd", 0) or 0), 2)
+        await investors_collection.update_one(
+            {"_id": _uid(uid)},
+            {"$set": {"stake_usd": stake}},
+        )
+        # Deposit increases pool bankroll (LTC entered the house).
+        bankroll = await adjust_pool_bankroll(usd, source="deposit")
+        await investor_ledger_collection.insert_one({
+            "user_id": uid,
+            "type": "deposit",
+            "amount": usd,
+            "stake_after": stake,
+            "bankroll_after": bankroll,
+            "coin": coin,
+            "coin_amount": coin_amount,
+            "address": address,
+            "created_at": datetime.utcnow(),
+        })
+        print(
+            f"[investor] deposit user={uid} +${usd} → stake=${stake} "
+            f"bankroll=${bankroll:.2f}"
+        )
+        return stake
 
 
 async def hydrate_investor_deposit_trackers():
     """Load active investor deposit addresses into the in-memory poller map."""
+    # Seed accounting bankroll once if missing (before any settle can race Apirone).
+    try:
+        await get_pool_bankroll(init_from_apirone=True)
+    except Exception as exc:
+        print(f"[investor] pool bankroll hydrate failed: {exc}")
     cursor = investors_collection.find({
         "active": True,
         "deposit_address": {"$nin": [None, ""]},
@@ -242,64 +580,82 @@ def house_pnl_from_match(self_won, his_bet_usd, my_bet_usd, rakeback):
 
 async def apply_investor_pnl(self_won, form):
     """
-    Split house P/L across active investors by stake / house_balance.
-    Called once per settled game from _flush_settle_ledger.
+    Split house P/L across active investors by stake / pool bankroll.
+
+    Concurrent tickets are safe: one global lock, then
+      share = stake / bankroll_before
+      stake += house_pnl * share
+      bankroll += house_pnl
+    so game B always sees bankroll/stakes after game A.
     """
     from bets import get_match_bets
-    from services import get_house_balance_usd
 
     his_bet_usd, my_bet_usd, _coin, rakeback = get_match_bets(form)
     house_pnl = house_pnl_from_match(self_won, his_bet_usd, my_bet_usd, rakeback)
     if house_pnl == 0:
         return
 
-    house_usd = await get_house_balance_usd()
-    if house_usd <= 0:
-        print(f"[investor] skip PnL — house_usd={house_usd}")
-        return
+    async with _investor_lock:
+        house_usd = await get_pool_bankroll(init_from_apirone=True)
+        if house_usd <= 0:
+            print(f"[investor] skip PnL — bankroll={house_usd}")
+            return
 
-    investors = await list_active_investors()
-    if not investors:
-        return
+        investors = await list_active_investors()
+        if not investors:
+            # Still move pool bankroll with house PnL so % stays coherent later.
+            await set_pool_bankroll(house_usd + house_pnl, source="pnl_no_investors")
+            return
 
-    channel_id = form.get("ticket_channel_id")
-    for doc in investors:
-        stake = round(float(doc.get("stake_usd", 0) or 0), 2)
-        if stake <= 0:
-            continue
-        uid = int(doc.get("discord_id") or doc["_id"])
-        share = stake / house_usd
-        delta = round(house_pnl * share, 2)
-        if delta == 0:
-            continue
-        new_stake = max(0.0, round(stake + delta, 2))
-        await investors_collection.update_one(
-            {"_id": _uid(uid)},
-            {
-                "$set": {
-                    "stake_usd": new_stake,
-                    "updated_at": datetime.utcnow(),
-                }
-            },
-        )
-        await investor_ledger_collection.insert_one({
-            "user_id": uid,
-            "type": "pnl",
-            "amount": delta,
-            "stake_before": stake,
-            "stake_after": new_stake,
-            "house_pnl": house_pnl,
-            "house_usd": house_usd,
-            "share": round(share, 6),
-            "self_won": bool(self_won),
-            "channel_id": int(channel_id) if channel_id else None,
-            "created_at": datetime.utcnow(),
-        })
+        channel_id = form.get("ticket_channel_id")
         print(
-            f"[investor] pnl user={uid} delta={delta:+.2f} "
-            f"stake {stake:.2f}->{new_stake:.2f} "
-            f"share={share:.4f} house_pnl={house_pnl:+.2f}"
+            f"[investor] apply PnL house_pnl={house_pnl:+.2f} "
+            f"bankroll=${house_usd:.2f} investors={len(investors)}"
         )
+        for doc in investors:
+            stake = round(float(doc.get("stake_usd", 0) or 0), 2)
+            if stake <= 0:
+                continue
+            uid = int(doc.get("discord_id") or doc["_id"])
+            share = stake / house_usd
+            delta = round(house_pnl * share, 2)
+            if delta == 0:
+                continue
+            new_stake = max(0.0, round(stake + delta, 2))
+            await investors_collection.update_one(
+                {"_id": _uid(uid)},
+                {
+                    "$set": {
+                        "stake_usd": new_stake,
+                        "updated_at": datetime.utcnow(),
+                    }
+                },
+            )
+            await investor_ledger_collection.insert_one({
+                "user_id": uid,
+                "type": "pnl",
+                "amount": delta,
+                "stake_before": stake,
+                "stake_after": new_stake,
+                "house_pnl": house_pnl,
+                "house_usd": house_usd,
+                "bankroll_src": "pool",
+                "share": round(share, 6),
+                "self_won": bool(self_won),
+                "channel_id": int(channel_id) if channel_id else None,
+                "created_at": datetime.utcnow(),
+            })
+            print(
+                f"[investor] pnl user={uid} delta={delta:+.2f} "
+                f"stake {stake:.2f}->{new_stake:.2f} "
+                f"share={share:.4%} house_pnl={house_pnl:+.2f} "
+                f"bankroll=${house_usd:.2f}"
+            )
+
+        new_bankroll = await set_pool_bankroll(
+            house_usd + house_pnl, source="pnl"
+        )
+        print(f"[investor] pool bankroll ${house_usd:.2f} → ${new_bankroll:.2f}")
 
 
 async def investor_withdraw(discord_id, usd_amount, ltc_address):
@@ -311,78 +667,92 @@ async def investor_withdraw(discord_id, usd_amount, ltc_address):
     if not address:
         return False, "❌ Missing LTC address."
 
-    doc = await get_investor(discord_id)
-    if not doc or not doc.get("active"):
-        return False, "❌ You are not an active investor."
-
-    uid = int(doc.get("discord_id") or discord_id)
-    balance = round(float(doc.get("stake_usd", 0) or 0), 2)
-
     raw = str(usd_amount or "").strip().lower()
-    if raw == "all":
-        usd = balance
-    else:
-        try:
-            usd = round(float(usd_amount), 2)
-        except (TypeError, ValueError):
-            return False, "❌ Amount must be a number or `all`."
-    if usd <= 0:
+    remaining = None
+    usd = None
+    uid = None
+
+    async with _investor_lock:
+        doc = await get_investor(discord_id)
+        if not doc or not doc.get("active"):
+            return False, "❌ You are not an active investor."
+
+        uid = int(doc.get("discord_id") or discord_id)
+        balance = round(float(doc.get("stake_usd", 0) or 0), 2)
+
         if raw == "all":
-            return False, "❌ Stake is `$0.00` — nothing to withdraw."
-        return False, "❌ Amount must be greater than 0."
-    if balance < usd:
-        return False, f"❌ Insufficient stake (`{_fmt_money(balance)}` available)."
+            usd = balance
+        else:
+            try:
+                usd = round(float(usd_amount), 2)
+            except (TypeError, ValueError):
+                return False, "❌ Amount must be a number or `all`."
+        if usd <= 0:
+            if raw == "all":
+                return False, "❌ Stake is `$0.00` — nothing to withdraw."
+            return False, "❌ Amount must be greater than 0."
+        if balance < usd:
+            return False, f"❌ Insufficient stake (`{_fmt_money(balance)}` available)."
 
-    result = await investors_collection.find_one_and_update(
-        {"_id": _uid(uid), "active": True, "stake_usd": {"$gte": usd}},
-        {
-            "$inc": {"stake_usd": -usd},
-            "$set": {"updated_at": datetime.utcnow()},
-        },
-        return_document=True,
-    )
-    if not result:
-        return False, "❌ Insufficient stake."
+        result = await investors_collection.find_one_and_update(
+            {"_id": _uid(uid), "active": True, "stake_usd": {"$gte": usd}},
+            {
+                "$inc": {"stake_usd": -usd},
+                "$set": {"updated_at": datetime.utcnow()},
+            },
+            return_document=True,
+        )
+        if not result:
+            return False, "❌ Insufficient stake."
 
-    remaining = round(float(result.get("stake_usd", 0) or 0), 2)
-    await investors_collection.update_one(
-        {"_id": _uid(uid)},
-        {"$set": {"stake_usd": remaining}},
-    )
+        remaining = round(float(result.get("stake_usd", 0) or 0), 2)
+        await investors_collection.update_one(
+            {"_id": _uid(uid)},
+            {"$set": {"stake_usd": remaining}},
+        )
+        # Withdraw removes capital from the house pool.
+        await adjust_pool_bankroll(-usd, source="withdraw")
 
     from services import admin_withdraw_usd
 
     ok, msg = await admin_withdraw_usd("ltc", address, usd)
     if not ok:
-        refunded = await investors_collection.find_one_and_update(
-            {"_id": _uid(uid)},
-            {
-                "$inc": {"stake_usd": usd},
-                "$set": {"updated_at": datetime.utcnow()},
-            },
-            return_document=True,
-        )
-        restored = round(float((refunded or {}).get("stake_usd", balance) or balance), 2)
-        await investors_collection.update_one(
-            {"_id": _uid(uid)},
-            {"$set": {"stake_usd": restored}},
-        )
-        await investor_ledger_collection.insert_one({
-            "user_id": uid,
-            "type": "withdraw_failed_refund",
-            "amount": usd,
-            "stake_after": restored,
-            "address": address,
-            "error": msg,
-            "created_at": datetime.utcnow(),
-        })
+        async with _investor_lock:
+            refunded = await investors_collection.find_one_and_update(
+                {"_id": _uid(uid)},
+                {
+                    "$inc": {"stake_usd": usd},
+                    "$set": {"updated_at": datetime.utcnow()},
+                },
+                return_document=True,
+            )
+            restored = round(
+                float((refunded or {}).get("stake_usd", remaining + usd) or 0), 2
+            )
+            await investors_collection.update_one(
+                {"_id": _uid(uid)},
+                {"$set": {"stake_usd": restored}},
+            )
+            bankroll = await adjust_pool_bankroll(usd, source="withdraw_refund")
+            await investor_ledger_collection.insert_one({
+                "user_id": uid,
+                "type": "withdraw_failed_refund",
+                "amount": usd,
+                "stake_after": restored,
+                "bankroll_after": bankroll,
+                "address": address,
+                "error": msg,
+                "created_at": datetime.utcnow(),
+            })
         return False, msg
 
+    bankroll = await get_pool_bankroll(init_from_apirone=False)
     await investor_ledger_collection.insert_one({
         "user_id": uid,
         "type": "withdraw",
         "amount": -usd,
         "stake_after": remaining,
+        "bankroll_after": bankroll,
         "address": address,
         "created_at": datetime.utcnow(),
     })

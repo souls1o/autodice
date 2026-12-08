@@ -124,6 +124,8 @@ def save_session_from_form(channel_id, form):
         session["settled_bets"] = dict(form["settled_bets"])
     if form.get("match_fair_edge") is not None:
         session["match_fair_edge"] = form["match_fair_edge"]
+    if form.get("match_house_bankroll_usd") is not None:
+        session["match_house_bankroll_usd"] = form["match_house_bankroll_usd"]
     if form.get("hold_stake_deducted") is not None:
         session["hold_stake_deducted"] = form["hold_stake_deducted"]
     if form.get("stake_from_hold") is not None:
