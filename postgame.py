@@ -120,13 +120,118 @@ async def _get_guild_channel(guild, channel_id, bot=None):
     return channel
 
 
-async def post_victory_message(guild, form, bot=None):
-    confirmer_id = form.get("game_confirmer_user_id")
-    if not confirmer_id:
+async def _post_vouch_message(guild, confirmer_id, games, bot=None):
+    """Post `v @confirmer xN` for N completed games under that confirmer."""
+    try:
+        confirmer_id = int(confirmer_id)
+        games = int(games)
+    except (TypeError, ValueError):
+        return
+    if not confirmer_id or games <= 0:
         return
     channel = await _get_guild_channel(guild, config.VOUCH_CHANNEL_ID, bot)
-    if channel:
-        await send_channel(channel, f"v <@{confirmer_id}>")
+    if not channel:
+        return
+    await send_channel(channel, f"v <@{confirmer_id}> x{games}")
+    print(f"[vouch] posted v <@{confirmer_id}> x{games}")
+
+
+def _vouch_state(form=None, session=None):
+    """Read pending vouch confirmer/games from form or ticket session."""
+    src = form or {}
+    confirmer = src.get("vouch_confirmer_id")
+    games = src.get("vouch_games")
+    if session is not None:
+        if confirmer is None:
+            confirmer = session.get("vouch_confirmer_id")
+        if games is None:
+            games = session.get("vouch_games")
+    try:
+        confirmer = int(confirmer) if confirmer is not None else None
+    except (TypeError, ValueError):
+        confirmer = None
+    try:
+        games = int(games or 0)
+    except (TypeError, ValueError):
+        games = 0
+    return confirmer, max(0, games)
+
+
+def _set_vouch_state(form, session, confirmer_id, games):
+    games = max(0, int(games or 0))
+    confirmer_id = int(confirmer_id) if confirmer_id else None
+    if form is not None:
+        if confirmer_id and games > 0:
+            form["vouch_confirmer_id"] = confirmer_id
+            form["vouch_games"] = games
+        else:
+            form.pop("vouch_confirmer_id", None)
+            form.pop("vouch_games", None)
+    if session is not None:
+        if confirmer_id and games > 0:
+            session["vouch_confirmer_id"] = confirmer_id
+            session["vouch_games"] = games
+        else:
+            session.pop("vouch_confirmer_id", None)
+            session.pop("vouch_games", None)
+
+
+async def flush_pending_vouch(guild, form=None, session=None, bot=None):
+    """Post any pending batched vouch and clear counters."""
+    confirmer_id, games = _vouch_state(form, session)
+    if confirmer_id and games > 0:
+        await _post_vouch_message(guild, confirmer_id, games, bot)
+    _set_vouch_state(form, session, None, 0)
+    return confirmer_id, games
+
+
+async def on_confirmer_assigned(channel, form, new_confirmer_id, bot=None):
+    """
+    When MM confirmer changes mid-ticket, immediately vouch the previous confirmer
+    for games already completed under them.
+    """
+    try:
+        new_id = int(new_confirmer_id) if new_confirmer_id is not None else None
+    except (TypeError, ValueError):
+        new_id = None
+    if not new_id:
+        return
+
+    session = get_ticket_session(channel.id)
+    prev_id, prev_games = _vouch_state(form, session)
+    if prev_id and prev_id != new_id and prev_games > 0:
+        guild = getattr(channel, "guild", None)
+        await _post_vouch_message(guild, prev_id, prev_games, bot)
+        _set_vouch_state(form, session, None, 0)
+        save_session_from_form(channel.id, form)
+
+
+async def record_vouch_game(channel, form, bot=None):
+    """
+    Count one completed game toward the current confirmer's pending vouch.
+    Flushes the previous confirmer first if they differ (safety net).
+    """
+    try:
+        confirmer_id = int(form.get("game_confirmer_user_id") or 0) or None
+    except (TypeError, ValueError):
+        confirmer_id = None
+    if not confirmer_id:
+        return
+
+    session = get_ticket_session(channel.id)
+    prev_id, prev_games = _vouch_state(form, session)
+    if prev_id and prev_id != confirmer_id and prev_games > 0:
+        guild = getattr(channel, "guild", None)
+        await _post_vouch_message(guild, prev_id, prev_games, bot)
+        prev_games = 0
+
+    games = (prev_games if prev_id == confirmer_id else 0) + 1
+    _set_vouch_state(form, session, confirmer_id, games)
+    save_session_from_form(channel.id, form)
+    print(
+        f"[vouch] ticket={channel.id} confirmer={confirmer_id} "
+        f"pending_games={games}"
+    )
 
 
 async def announce_game_result(ticket_channel, form, self_won, bot_user, bot=None):
@@ -391,9 +496,10 @@ async def _post_game_background(channel, form, self_won, bot_user, bot):
             await _report_end_game("notify_admin_game_result", exc, bot, channel)
 
     try:
-        await post_victory_message(channel.guild, form, bot)
+        # Batch vouch until ticket close / confirmer switch (not per-game).
+        await record_vouch_game(channel, form, bot)
     except Exception as exc:
-        await _report_end_game("post_victory_message", exc, bot, channel)
+        await _report_end_game("record_vouch_game", exc, bot, channel)
 
 
 async def get_or_create_ticket_house_address(channel, form=None, coin="ltc"):

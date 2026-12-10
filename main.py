@@ -31,6 +31,7 @@ from state import (
     is_maintenance_mode,
     is_ticket_channel,
     set_auto_post_channel_id,
+    ticket_sessions,
     toggle_maintenance,
 )
 
@@ -277,6 +278,21 @@ async def on_guild_channel_delete(channel):
     if channel.id == get_auto_post_channel_id():
         clear_auto_post_channel_override()
         print(f"[auto_post] channel deleted — will look for #{config.AUTO_POST_CHANNEL_NAME}")
+    # Ticket close → post batched vouch for the last confirmer.
+    try:
+        from postgame import flush_pending_vouch
+
+        form = active_forms.get(channel.id)
+        session = ticket_sessions.get(channel.id)
+        if form or session:
+            await flush_pending_vouch(
+                getattr(channel, "guild", None),
+                form=form,
+                session=session,
+                bot=bot,
+            )
+    except Exception as exc:
+        print(f"[vouch] flush on channel delete failed: {exc}")
     clear_ticket_session(channel.id)
 
 
@@ -530,6 +546,30 @@ async def _handle_message(message: discord.Message):
                     print(f"[dm] !withdraw failed: {exc}")
                     await reply_message(message, "❌ Withdraw failed (timeout or error).")
                     return
+                if ok:
+                    # House capital out → shrink investor pool (stakes unchanged).
+                    try:
+                        from investors import apply_house_withdraw_to_pool
+
+                        pool_info = await asyncio.wait_for(
+                            apply_house_withdraw_to_pool(
+                                usd_raw, coin=coin, address=address
+                            ),
+                            timeout=10.0,
+                        )
+                        text = (
+                            f"{text}\n"
+                            f"**Investor pool:** "
+                            f"`${float(pool_info.get('pool_before') or 0):,.2f}` → "
+                            f"`${float(pool_info.get('bankroll') or 0):,.2f}` "
+                            f"(stakes unchanged)"
+                        )
+                    except Exception as exc:
+                        print(f"[dm] !withdraw pool debit failed: {exc}")
+                        text = (
+                            f"{text}\n"
+                            f"⚠️ Sent, but investor pool was not reduced — check logs."
+                        )
                 await reply_message(message, text)
                 return
             await reply_message(

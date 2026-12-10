@@ -1459,6 +1459,12 @@ async def handle_global_listeners(message, bot_user, start_game_fn, bot=None):
             and message.content.strip() == expected.strip()
             and member_has_listen_role(message.author)
         ):
+            from postgame import on_confirmer_assigned
+
+            # New confirmer → vouch prior confirmer's completed games immediately.
+            await on_confirmer_assigned(
+                message.channel, form, message.author.id, bot=bot
+            )
             form["game_confirmer_user_id"] = message.author.id
             form["mm_confirm_sent"] = True
             await reply_message(message, "conf")

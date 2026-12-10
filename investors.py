@@ -427,7 +427,17 @@ async def rebuild_investor_stakes_from_ledger(starting_bankroll=None):
 
     async with _investor_lock:
         events = await investor_ledger_collection.find(
-            {"type": {"$in": ["deposit", "withdraw", "pnl", "house_deposit"]}}
+            {
+                "type": {
+                    "$in": [
+                        "deposit",
+                        "withdraw",
+                        "pnl",
+                        "house_deposit",
+                        "house_withdraw",
+                    ]
+                }
+            }
         ).sort([("created_at", 1), ("_id", 1)]).to_list(None)
 
         if not events:
@@ -489,9 +499,9 @@ async def rebuild_investor_stakes_from_ledger(starting_bankroll=None):
             if item[0] == "single":
                 e = item[1]
                 amt = round(float(e.get("amount") or 0), 2)
-                if e.get("type") == "house_deposit":
-                    # House top-up: pool only, no investor stake.
-                    bankroll = round(bankroll + amt, 2)
+                if e.get("type") in ("house_deposit", "house_withdraw"):
+                    # House capital in/out: pool only, no investor stake.
+                    bankroll = max(0.0, round(bankroll + amt, 2))
                     continue
                 uid = _touch(e.get("user_id"))
                 if e.get("type") == "deposit":
@@ -873,6 +883,45 @@ async def credit_house_deposit(usd, *, coin_amount=None, coin="ltc", address=Non
             "pool_delta": pool_delta,
             "bankroll": bankroll,
             "apirone": apirone,
+        }
+
+
+async def apply_house_withdraw_to_pool(usd, *, coin=None, address=None):
+    """
+    After admin house capital leaves Apirone: shrink investor pool only.
+    Investor stakes are unchanged, so their ownership % rises.
+    """
+    usd = round(float(usd or 0), 2)
+    if usd <= 0:
+        return {
+            "pool_delta": 0.0,
+            "bankroll": await get_pool_bankroll(init_from_apirone=True),
+        }
+
+    async with _investor_lock:
+        await _mark_stakes_to_ltc_price_unlocked()
+        pool_before = await get_pool_bankroll(init_from_apirone=True)
+        bankroll = await adjust_pool_bankroll(-usd, source="house_withdraw")
+        pool_delta = round(bankroll - pool_before, 2)
+        await investor_ledger_collection.insert_one({
+            "user_id": None,
+            "type": "house_withdraw",
+            "amount": pool_delta,  # negative
+            "withdrawn_usd": usd,
+            "pool_before": pool_before,
+            "bankroll_after": bankroll,
+            "coin": coin,
+            "address": address,
+            "created_at": datetime.utcnow(),
+        })
+        print(
+            f"[house] withdraw ${usd:.2f} → pool {pool_before:.2f}->{bankroll:.2f} "
+            f"(delta=${pool_delta:.2f}) addr={address}"
+        )
+        return {
+            "pool_delta": pool_delta,
+            "bankroll": bankroll,
+            "pool_before": pool_before,
         }
 
 

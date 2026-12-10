@@ -104,6 +104,20 @@ def save_session_from_form(channel_id, form):
         session["funds_recipient_id"] = form["funds_recipient_id"]
     if form.get("game_confirmer_user_id"):
         session["game_confirmer_user_id"] = form["game_confirmer_user_id"]
+    if "vouch_confirmer_id" in form:
+        if form.get("vouch_confirmer_id"):
+            session["vouch_confirmer_id"] = form["vouch_confirmer_id"]
+        else:
+            session.pop("vouch_confirmer_id", None)
+    if "vouch_games" in form:
+        try:
+            vg = int(form.get("vouch_games") or 0)
+        except (TypeError, ValueError):
+            vg = 0
+        if vg > 0:
+            session["vouch_games"] = vg
+        else:
+            session.pop("vouch_games", None)
     if form.get("payout_address"):
         session["payout_address"] = form["payout_address"]
     if form.get("house_deposit_addresses"):
@@ -183,6 +197,9 @@ def apply_session_to_form(channel_id, form):
     form["player_hold_usd"] = session.get("player_hold_usd", 0.0)
     form["winnings_coin"] = session.get("winnings_coin", "ltc")
     form["game_confirmer_user_id"] = session.get("game_confirmer_user_id")
+    if session.get("vouch_confirmer_id"):
+        form["vouch_confirmer_id"] = session["vouch_confirmer_id"]
+        form["vouch_games"] = int(session.get("vouch_games") or 0)
     if session.get("payout_address") and not form.get("payout_address"):
         form["payout_address"] = session["payout_address"]
     if session.get("house_deposit_addresses"):
@@ -237,6 +254,9 @@ def new_form_dict(channel_id, ticket_user_id):
         "game_confirmer_user_id": session.get("game_confirmer_user_id"),
         "total_wagered_usd": session.get("total_wagered_usd", 0.0),
     }
+    if session.get("vouch_confirmer_id"):
+        form["vouch_confirmer_id"] = session["vouch_confirmer_id"]
+        form["vouch_games"] = int(session.get("vouch_games") or 0)
     if session.get("payout_address"):
         form["payout_address"] = session["payout_address"]
     if session.get("house_deposit_addresses"):
